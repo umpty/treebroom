@@ -123,6 +123,24 @@ fn a_plan_names_what_the_run_removes() {
 }
 
 #[test]
+fn a_summary_tells_what_ignored_files_hold_back() {
+    let lab = Lab::new();
+    for name in ["one", "two", "three"] {
+        lab.squashed_worktree(name);
+        lab.write(&format!("{name}/dist/app.js"), "x\n");
+    }
+    lab.write("three/mine.txt", "mine\n");
+    let hint = "0 worktrees and 0 branches may go. Only ignored files keep 2 more worktrees, --disposable names those that may go";
+    let answer = lab.run(&["list"]);
+    assert!(answer.err.contains(hint), "{answer:?}");
+    let answer = lab.run(&["list", "--disposable", "dist"]);
+    assert!(
+        answer.err.contains("2 worktrees and 2 branches of"),
+        "{answer:?}"
+    );
+}
+
+#[test]
 fn quiet_leaves_only_errors() {
     let lab = Lab::new();
     lab.squashed_worktree("work");

@@ -70,7 +70,7 @@ treebroom empty --older-than 7 ~/code
 
 A branch is merged when a base branch contains its commit. For a squash or a rebase one commit of the base has to exist in which every file that the branch changed is the same, or has the change without a remainder. When a commit changed the same files and the content differs, the branch is `unsure` and stays. Names, messages and pull requests prove nothing.
 
-The base branches are the default branch of each remote and `main`, `master`, `trunk`, `develop`, `development` and `dev`. `--base` names another. treebroom does not fetch, so run `git fetch` first.
+The base branches are the default branch of `origin` and `upstream`, and `main`, `master`, `trunk`, `develop`, `development` and `dev`, there and in the repository itself. `--base` names another. These branches, `staging`, `production`, `gh-pages`, `release` and `release/*` are never removed, and `--keep` adds to them. treebroom does not fetch, so run `git fetch` first.
 
 ### Undo
 

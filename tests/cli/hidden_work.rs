@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use crate::lab::Lab;
 
@@ -32,17 +33,20 @@ fn a_changed_file() {
 fn a_changed_file_that_looks_the_same_to_a_glance() {
     let lab = merged();
     let path = lab.path("work/conf.txt");
-    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    // Old enough that git does not look at the content for safety.
+    let time = SystemTime::now() - Duration::from_secs(5000);
+    let set_time = || {
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    set_time();
+    lab.git_in("work", &["update-index", "--refresh"]);
     lab.write("work/conf.txt", "fonc\n");
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
+    set_time();
     for setting in [["core.trustctime", "false"], ["core.checkStat", "minimal"]] {
         lab.git_in("repo", &["config", setting[0], setting[1]]);
     }
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
     stays(&lab, "1 file changed: conf.txt");
 }
 

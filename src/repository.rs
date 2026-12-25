@@ -162,6 +162,22 @@ impl Config {
         })
     }
 
+    /// The remotes that finished work goes to. What a colleague merged into a
+    /// remote of their own says nothing about this repository.
+    fn main_remotes(&self) -> Vec<&[u8]> {
+        let chosen = self.last("checkout.defaultremote").map(OsStr::as_bytes);
+        let names = [Some(&b"origin"[..]), Some(b"upstream"), chosen];
+        let all: Vec<&[u8]> = self.remotes().collect();
+        let main = all
+            .iter()
+            .copied()
+            .filter(|remote| names.contains(&Some(remote)));
+        match (main.collect::<Vec<_>>(), &all[..]) {
+            (main, [only]) if main.is_empty() => vec![only],
+            (main, _) => main,
+        }
+    }
+
     fn is_mirror(&self) -> bool {
         self.0.iter().any(|(key, values)| {
             key.starts_with(b"remote.")
@@ -327,7 +343,7 @@ impl Repository {
             let default = self.config.last("init.defaultbranch").map(OsStr::to_owned);
             let common_names = MERGED_INTO.iter().map(OsString::from).chain(default);
             let common_names: Vec<OsString> = common_names.collect();
-            for remote in self.config.remotes() {
+            for remote in self.config.main_remotes() {
                 let remote = OsStr::from_bytes(remote);
                 let mut head = OsString::from(remote);
                 head.push("/HEAD");

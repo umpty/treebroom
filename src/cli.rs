@@ -956,6 +956,14 @@ fn summary(survey: &Survey) -> String {
     if forgotten > 0 {
         _ = write!(text, ", {} forgotten", count(forgotten, "worktree"));
     }
+    let ignored = items().filter(|item| item.has_only_ignored).count() as u64;
+    if ignored > 0 {
+        _ = write!(
+            text,
+            ". Only ignored files keep {}, --disposable names those that may go",
+            count(ignored, "more worktree")
+        );
+    }
     text
 }
 
