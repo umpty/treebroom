@@ -119,7 +119,8 @@ pub(crate) struct Findings {
     /// Space that comes free when all of it goes.
     pub(crate) bytes: u64,
     pub(crate) head: Option<Head>,
-    /// Commits that a detached head was on when it went elsewhere.
+    /// Commits that a detached head was on when it went elsewhere, and those of
+    /// references that only this worktree has.
     pub(crate) left_behind: Vec<Oid>,
     /// Every commit it was on, as far as git remembers.
     pub(crate) visited: Vec<Oid>,
@@ -223,6 +224,7 @@ impl Examination<'_> {
             reflog::read(&halves.admin.join("logs/HEAD"))?
         };
         let mut left: Vec<Oid> = log.iter().filter_map(reflog::Entry::left_behind).collect();
+        left.extend(self.own_references(halves)?);
         left.sort();
         left.dedup();
         self.findings.left_behind = left;
@@ -234,6 +236,21 @@ impl Examination<'_> {
         visited.dedup();
         self.findings.visited = visited;
         Ok(())
+    }
+
+    /// The commits of references that only this worktree has.
+    fn own_references(&self, halves: &Halves) -> Result<Vec<Oid>> {
+        if !self.around.tables && !halves.admin.join("refs/worktree").exists() {
+            return Ok(Vec::new());
+        }
+        let place = Place::Worktree {
+            admin: &halves.admin,
+            common: self.around.common,
+            files: &halves.admin,
+        };
+        let arguments = ["--format=%(objectname)", "refs/worktree"];
+        let answer = git::run(place, "for-each-ref", arguments)?;
+        Ok(git::lines(&answer).filter_map(Oid::parse).collect())
     }
 
     /// Examines what git still has of a worktree whose files are gone.

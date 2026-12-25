@@ -436,12 +436,12 @@ impl Kept {
             fs::rename(&files, &home).map_err(Error::file(&home))?;
         }
         if worktree.had_files {
-            let answer = git::run(
-                Place::Directory(&home),
-                "rev-parse",
-                ["--path-format=absolute", "--git-common-dir"],
-            )?;
-            if fs::canonicalize(git::path(&answer)).ok() != fs::canonicalize(&self.common).ok() {
+            // The repository may have moved since.
+            if !self.is_known(&home) {
+                let place = Place::Repository(&self.common);
+                git::run(place, "worktree", [OsStr::new("repair"), home.as_os_str()])?;
+            }
+            if !self.is_known(&home) {
                 return Err(Error::Refused(format!(
                     "{} is back, but git takes it for another repository",
                     quote(&home)
@@ -449,6 +449,16 @@ impl Kept {
             }
         }
         self.forget()
+    }
+
+    /// Whether git finds this repository from the files of a worktree.
+    fn is_known(&self, files: &Path) -> bool {
+        let arguments = ["--path-format=absolute", "--git-common-dir"];
+        let answer = git::run(Place::Directory(files), "rev-parse", arguments);
+        let found = answer
+            .ok()
+            .and_then(|answer| fs::canonicalize(git::path(&answer)).ok());
+        found.is_some() && found == fs::canonicalize(&self.common).ok()
     }
 
     /// Finds another name for the directory git keeps for a worktree, because

@@ -40,11 +40,8 @@ impl<W: Write> Text<W> {
             count(worktrees, "worktree"),
             count(branches, "branch")
         );
-        if repository.has_remote() {
-            match repository.fetched {
-                Some(time) => _ = write!(title, ", fetched {} ago", age(now.saturating_sub(time))),
-                None => title.push_str(", never fetched"),
-            }
+        if let Some(time) = repository.fetched.filter(|_| repository.has_remote()) {
+            _ = write!(title, ", fetched {} ago", age(now.saturating_sub(time)));
         }
         writeln!(self.out, "{}", self.bold(&title))?;
         self.rows(&surveyed.items, |item| item.reasons.clone())?;

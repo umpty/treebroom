@@ -101,7 +101,9 @@ impl Run<'_> {
         }
         let builds_paths: Vec<PathBuf> =
             item.builds.iter().map(|build| build.path.clone()).collect();
-        kept.finish(&builds_paths, bytes)?;
+        kept.finish(&builds_paths, bytes).map_err(|error| {
+            Error::Refused(format!("is removed, but not all of it is deleted: {error}"))
+        })?;
         Ok(Outcome::Removed {
             freed: builds,
             kept: bytes,

@@ -180,7 +180,7 @@ fn references_in_tables() {
     lab.git_in("tables", &["merge", "--quiet", "--no-edit", "work"]);
     lab.git_in("tables", &["merge", "--quiet", "--no-edit", "left"]);
     lab.verdict_with("left", &["../tables"])
-        .stays_because("made on a detached head");
+        .stays_because("only this worktree leads to it");
     lab.verdict_with("work", &["../tables"]).is_done();
     let head = lab.git_in("work", &["rev-parse", "HEAD"]);
     let answer = lab.run_in("tables", &["clean", "--yes"]);

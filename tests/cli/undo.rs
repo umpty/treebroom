@@ -233,6 +233,55 @@ fn a_branch_that_is_checked_out_again() {
 }
 
 #[test]
+fn a_repository_that_moved_since() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    fs::rename(lab.path("repo"), lab.path("moved")).unwrap();
+    let answer = lab.run_in("moved", &["undo"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worktree_on_another_file_system() {
+    use std::os::unix::fs::MetadataExt;
+    let lab = Lab::new();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let device = |path: &std::path::Path| fs::metadata(path).unwrap().dev();
+    assert_ne!(
+        device(other.path()),
+        device(&lab.root),
+        "the test needs two file systems"
+    );
+    let path = other.path().join("work");
+    let name = path.to_str().unwrap();
+    lab.git_in(
+        "repo",
+        &["worktree", "add", "--quiet", "-b", "work", name, "main"],
+    );
+    fs::write(path.join("x.txt"), "x\n").unwrap();
+    lab.git(&path, &["add", "x.txt"]);
+    lab.git(&path, &["commit", "--quiet", "--message", "x"]);
+    lab.git_in(
+        "repo",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
+    );
+    let before = snapshot(&path);
+    for step in [&["undo"][..], &["empty", "--yes"]] {
+        assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+        assert_eq!(lab.run(step).code, Some(0));
+        if step[0] == "undo" {
+            assert_eq!(snapshot(&path), before);
+        }
+    }
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn a_run_that_was_killed_at_any_step() {
     // The states between two steps, made by undoing the later ones by hand.
     for step in 0..4 {

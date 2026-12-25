@@ -184,7 +184,17 @@ fn commits_that_a_detached_head_left_behind() {
     lab.write("work/more.txt", "more\n");
     lab.commit("work", "more");
     lab.git_in("work", &["checkout", "--quiet", "work"]);
-    stays(&lab, "was made on a detached head and is in no branch");
+    stays(&lab, "is in no branch, and only this worktree leads to it");
+}
+
+#[test]
+fn a_reference_of_its_own() {
+    let lab = merged();
+    lab.write("work/more.txt", "more\n");
+    lab.commit("work", "more");
+    lab.git_in("work", &["update-ref", "refs/worktree/mine", "HEAD"]);
+    lab.git_in("work", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    stays(&lab, "is in no branch, and only this worktree leads to it");
 }
 
 #[test]
@@ -433,6 +443,22 @@ fn a_program_that_uses_it() {
     sleeper.wait().unwrap();
     verdict.stays_because("in use by sleep");
     assert!(is_there, "{answer:?}");
+}
+
+#[test]
+fn the_directory_the_user_is_in() {
+    let lab = merged();
+    for directory in ["work", "work/node_modules"] {
+        fs::create_dir_all(lab.path(directory)).unwrap();
+        let answer = lab.run_in(directory, &["clean", "--yes"]);
+        assert!(answer.err.contains("nothing may go"), "{answer:?}");
+        assert!(
+            lab.run_in(directory, &["list"])
+                .out
+                .contains("in use by this command")
+        );
+    }
+    lab.verdict("work").is_done();
 }
 
 #[test]

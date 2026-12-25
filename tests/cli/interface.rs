@@ -210,6 +210,63 @@ fn a_git_that_is_missing_or_too_old() {
     assert!(answer.err.contains("git 2.17.1 is too old"), "{answer:?}");
 }
 
+#[test]
+fn output_that_nobody_reads_does_not_hide_a_run() {
+    let lab = Lab::new();
+    lab.squashed_worktree("one");
+    lab.squashed_worktree("two");
+    let mut child = lab
+        .program("repo")
+        .args(["clean", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let answer = Answer::new(&child.wait_with_output().unwrap());
+    assert_eq!(answer.code, Some(1));
+    assert!(
+        answer.err.contains("stopped, because the output"),
+        "{answer:?}"
+    );
+    assert!(
+        answer.err.contains("undo with: treebroom undo"),
+        "{answer:?}"
+    );
+    assert!(!lab.path("one").exists() && lab.path("two").exists());
+}
+
+#[test]
+fn a_signal_ends_the_question() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let program = env!("CARGO_BIN_EXE_treebroom");
+    let mut script = lab.command("script", &lab.path("repo"));
+    if cfg!(target_os = "macos") {
+        script.args(["-q", "/dev/null", program, "clean"]);
+    } else {
+        script.args(["-qec", &format!("exec {program} clean"), "/dev/null"]);
+    }
+    let mut child = script
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut screen = child.stdout.take().unwrap();
+    let mut text = String::new();
+    let mut byte = [0];
+    while !text.contains("[y/N]") {
+        std::io::Read::read_exact(&mut screen, &mut byte).unwrap();
+        text.push(char::from(byte[0]));
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\x03").unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    assert_eq!(status.code(), Some(130), "{text}");
+    assert!(lab.path("work").exists());
+}
+
 /// Runs in a terminal of its own, made by the script program of the system.
 fn in_a_terminal(lab: &Lab, keys: &str) -> String {
     let program = env!("CARGO_BIN_EXE_treebroom");

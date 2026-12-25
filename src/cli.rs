@@ -5,7 +5,8 @@ use std::fmt::{Display, Write as _};
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
@@ -471,13 +472,29 @@ fn undo_command<'a>(run: &str, paths: impl IntoIterator<Item = &'a Path>) -> Str
     format!("{NAME} undo --run {run} {}", paths.join(" "))
 }
 
-/// Asks a question whose answer is no unless it is yes.
-fn confirm(question: &str) -> Result<bool, Failure> {
+/// Asks a question whose answer is no unless it is yes. A signal ends the wait.
+fn confirm(question: &str, signal: &Signal) -> Result<bool, Failure> {
+    const GLANCE: Duration = Duration::from_millis(50);
     let mut stderr = io::stderr();
     write!(stderr, "{question} [y/N] ")?;
     stderr.flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answer = String::new();
+        let read = io::stdin().read_line(&mut answer);
+        // Nobody listens any more after a signal.
+        _ = sender.send(read.map(|_| answer));
+    });
+    let answer = loop {
+        match receiver.recv_timeout(GLANCE) {
+            Ok(answer) => break answer?,
+            Err(_) if signal.exit_code().is_some() => {
+                writeln!(stderr)?;
+                return Err(Error::Stopped.into());
+            }
+            Err(_) => {}
+        }
+    };
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
@@ -528,7 +545,7 @@ fn run_clean(clean: &Clean, signal: &Signal) -> Result<ExitCode, Failure> {
         }
         return Ok(code);
     }
-    if !clean.consent.yes && !confirm(&format!("Remove {amount}?"))? {
+    if !clean.consent.yes && !confirm(&format!("Remove {amount}?"), signal)? {
         complain(&"nothing was changed");
         return Ok(ExitCode::FAILURE);
     }
@@ -541,8 +558,17 @@ fn run_clean(clean: &Clean, signal: &Signal) -> Result<ExitCode, Failure> {
     };
     let mut done = Done::default();
     for surveyed in &planned {
-        if remove_all(&run, surveyed, output, signal, &mut done)? == Went::Badly {
-            code = ExitCode::FAILURE;
+        match remove_all(&run, surveyed, output, signal, &mut done) {
+            Ok(Went::Well) => {}
+            Ok(Went::Badly) => code = ExitCode::FAILURE,
+            Err(Failure::Output(error)) => {
+                complain(&format!(
+                    "stopped, because the output cannot be written: {error}"
+                ));
+                code = ExitCode::FAILURE;
+                break;
+            }
+            Err(failure) => return Err(failure),
         }
     }
     if !output.quiet {
@@ -652,7 +678,6 @@ fn remove_all(
             went = Went::Badly;
         }
     }
-    let before = done.total.worktrees + done.total.branches;
     for item in &surveyed.items {
         if signal.check().is_err() {
             break;
@@ -660,6 +685,9 @@ fn remove_all(
         let (action, freed, reason) = match run.remove(repository, item) {
             Ok(Outcome::Removed { freed, kept }) => {
                 done.total.add(item);
+                if done.repositories.last().map(PathBuf::as_path) != Some(repository.directory()) {
+                    done.repositories.push(repository.directory().to_owned());
+                }
                 done.freed += freed;
                 done.kept += kept;
                 ("removed", Some(freed), None)
@@ -690,9 +718,6 @@ fn remove_all(
             };
             report::json(&mut io::stdout().lock(), Some(&step), repository, &item)?;
         }
-    }
-    if done.total.worktrees + done.total.branches > before {
-        done.repositories.push(repository.directory().to_owned());
     }
     Ok(went)
 }
@@ -838,7 +863,7 @@ fn run_empty(empty: &Empty, signal: &Signal) -> Result<ExitCode, Failure> {
         }
         return Ok(went.into());
     }
-    if !empty.consent.yes && !confirm(&format!("Delete {amount} for good?"))? {
+    if !empty.consent.yes && !confirm(&format!("Delete {amount} for good?"), signal)? {
         complain(&"nothing was changed");
         return Ok(ExitCode::FAILURE);
     }

@@ -350,7 +350,7 @@ impl Judge<'_> {
             .filter(|oid| self.unreachable.contains(oid) && !self.is_merged(oid));
         for oid in left {
             obstacles.push(format!(
-                "{} was made on a detached head and is in no branch",
+                "{} is in no branch, and only this worktree leads to it",
                 oid.short()
             ));
         }
