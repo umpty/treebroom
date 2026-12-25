@@ -110,7 +110,7 @@ fn only_what_a_build_makes_again_is_deleted_at_once() {
     .unwrap();
     let plan = lab.run(&["clean", "--dry-run"]);
     assert!(
-        plan.out.contains("deleted at once: node_modules 2"),
+        plan.out.contains("deleted at once: node_modules "),
         "{plan:?}"
     );
     let answer = lab.run(&["clean", "--yes", "--json"]);

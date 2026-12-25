@@ -147,6 +147,7 @@ fn a_stash_on_a_detached_head() {
     lab.git_in("work", &["checkout", "--quiet", "--detach"]);
     lab.write("work/conf.txt", "stashed\n");
     lab.git_in("work", &["stash", "push", "--quiet"]);
+    lab.git_in("repo", &["branch", "--delete", "--force", "work"]);
     stays(&lab, "a stash was made in it");
 }
 
@@ -172,6 +173,7 @@ fn commits_on_a_detached_head() {
     lab.git_in("work", &["checkout", "--quiet", "--detach"]);
     lab.write("work/more.txt", "more\n");
     lab.commit("work", "more");
+    lab.git_in("repo", &["branch", "--delete", "--force", "work"]);
     stays(&lab, "on a detached head and in no branch");
 }
 
@@ -192,7 +194,7 @@ fn commits_after_the_merge() {
     lab.commit("work", "more");
     lab.git_in("repo", &["fetch", "--quiet", "--prune"]);
     let verdict = lab.verdict("work");
-    verdict.stays_because("3 commits only here, the remote branch is gone");
+    verdict.stays_because("3 commits not merged and only here, the remote branch is gone");
     lab.run(&["clean", "--yes"]);
     assert!(lab.path("work/more.txt").exists() && lab.has_branch("work"));
 }
@@ -243,7 +245,7 @@ fn a_branch_that_a_rebase_elsewhere_returns_to() {
     lab.write("repo/conf.txt", "theirs\n");
     lab.commit("repo", "theirs");
     lab.git_fails("other", &["rebase", "main"]);
-    lab.git_in("repo", &["branch", "--force", "work", "main"]);
+    lab.git_in("repo", &["update-ref", "refs/heads/work", "main"]);
     lab.verdict("work")
         .stays_because("a rebase or bisect elsewhere goes back to the branch");
 }
@@ -321,6 +323,31 @@ fn files_in_a_submodule() {
     lab.git_in("work/lib", &["update-index", "--skip-worktree", "lib.txt"]);
     lab.write("work/lib/lib.txt", "changed\n");
     stays(&lab, "told to skip: lib/lib.txt");
+}
+
+#[test]
+fn a_submodule_at_another_commit() {
+    let lab = with_submodule();
+    lab.write("lib/lib.txt", "newer\n");
+    lab.commit("lib", "newer");
+    lab.git_in("lib", &["push", "--quiet", "origin", "main"]);
+    lab.git_in("work/lib", &["fetch", "--quiet", "origin"]);
+    lab.git_in("work/lib", &["checkout", "--quiet", "origin/main"]);
+    stays(&lab, "submodule lib: is at another commit");
+    lab.git_in("work", &["add", "lib"]);
+    stays(&lab, "1 file changed: lib");
+}
+
+#[test]
+fn files_where_a_submodule_could_be() {
+    let lab = with_submodule();
+    lab.git_in(
+        "work",
+        &["submodule", "--quiet", "deinit", "--force", "lib"],
+    );
+    lab.verdict("work").is_done();
+    lab.write("work/lib/mine.txt", "mine\n");
+    stays(&lab, "1 file not in git: lib");
 }
 
 #[test]

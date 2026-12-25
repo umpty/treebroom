@@ -169,7 +169,7 @@ fn a_matching_name_and_message_prove_nothing() {
     );
     lab.git_in("repo", &["push", "--quiet", "origin", "--delete", "work"]);
     lab.verdict("work")
-        .stays_because("2 commits only here, the remote branch is gone");
+        .stays_because("2 commits not merged and only here, the remote branch is gone");
 }
 
 #[test]

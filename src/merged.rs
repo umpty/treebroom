@@ -46,9 +46,9 @@ impl Merge {
         match self {
             Self::Contained { .. } => 4,
             Self::SameContent { .. } => 3,
-            Self::Nothing => 2,
-            Self::Resembles { .. } => 1,
-            Self::No => 0,
+            Self::Resembles { .. } => 2,
+            Self::No => 1,
+            Self::Nothing => 0,
         }
     }
 }
@@ -72,7 +72,7 @@ struct Work {
 /// Looks for every commit in every base. The best answer wins.
 pub(crate) fn find(place: Place, bases: &[Base], tips: &[Oid]) -> Result<HashMap<Oid, Merge>> {
     let mut answers: HashMap<Oid, Merge> = HashMap::new();
-    for base in bases {
+    for base in independent(place, bases)? {
         let open: Vec<Oid> = tips
             .iter()
             .filter(|tip| answers.get(tip).is_none_or(|answer| answer.rank() < 3))
@@ -90,6 +90,22 @@ pub(crate) fn find(place: Place, bases: &[Base], tips: &[Oid]) -> Result<HashMap
         }
     }
     Ok(answers)
+}
+
+/// Leaves out every base that another one contains.
+fn independent<'a>(place: Place, bases: &'a [Base]) -> Result<Vec<&'a Base>> {
+    if bases.len() < 2 {
+        return Ok(bases.iter().collect());
+    }
+    let answer = Git::new(place, "merge-base")
+        .args(["--independent"])
+        .args(bases.iter().map(|base| &base.oid))
+        .run()?;
+    let first = |oid| bases.iter().find(|base| base.oid == oid);
+    Ok(git::lines(&answer)
+        .filter_map(Oid::parse)
+        .filter_map(first)
+        .collect())
 }
 
 fn find_in(place: Place, base: &Base, tips: &[Oid]) -> Result<Vec<Merge>> {

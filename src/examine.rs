@@ -251,18 +251,7 @@ impl Examination<'_> {
                 common,
                 files: &halves.admin,
             };
-            let answer = Git::new(place, "diff-index")
-                .args([
-                    "--cached",
-                    "--name-only",
-                    "-z",
-                    "--no-renames",
-                    "HEAD",
-                    "--",
-                ])
-                .run()?;
-            let staged = parts(&answer).map(|name| PathBuf::from(OsStr::from_bytes(name)));
-            self.found(Reason::Staged, staged.collect());
+            self.found(Reason::Staged, staged(place)?);
         }
         self.modules(&halves.admin.join("modules"))?;
         let admin = walk(&halves.admin, self.around.sizes, &HashSet::new())?;
@@ -271,21 +260,27 @@ impl Examination<'_> {
     }
 
     fn tree(&mut self, tree: &Tree, halves: &Halves) -> Result<()> {
-        let status = status(tree)?;
+        let index = index(tree.place)?;
+        let links = || index.iter().filter(|entry| entry.is_link);
+        let is_checked_out = |entry: &&Indexed| exists(&tree.files.join(&entry.path).join(".git"));
+        let mut status = status(tree, links().any(|entry| is_checked_out(&entry)))?;
+        for entry in links().filter(|entry| !is_checked_out(entry)) {
+            // Git says nothing about files where a submodule could be.
+            let folder = tree.files.join(&entry.path);
+            if fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
+                status.untracked.push(entry.path.clone());
+            }
+        }
         self.found(Reason::Changed, tree.within(&status.changed));
         self.found(Reason::Untracked, tree.within(&status.untracked));
-        let index = index(tree.place)?;
         self.found(Reason::Hidden, tree.within(&hidden_changes(tree, &index)?));
         let large = self.large_files(tree)?;
         self.found(Reason::LargeFiles, tree.within(&large));
 
         let mut submodules = Vec::new();
-        for entry in index.iter().filter(|entry| entry.is_link) {
-            let path = tree.files.join(&entry.path);
-            if path.join(".git").exists() {
-                self.submodule(tree, &entry.path, halves)?;
-                submodules.push(path);
-            }
+        for entry in links().filter(is_checked_out) {
+            self.submodule(tree, entry, halves)?;
+            submodules.push(tree.files.join(&entry.path));
         }
         let ignored = status.ignored.iter().map(|path| tree.files.join(path));
         let ignored: HashSet<PathBuf> = ignored.collect();
@@ -450,9 +445,9 @@ impl Examination<'_> {
         Ok(only_here)
     }
 
-    fn submodule(&mut self, tree: &Tree, path: &Path, halves: &Halves) -> Result<()> {
-        let files = tree.files.join(path);
-        let inside = tree.inside.join(path);
+    fn submodule(&mut self, tree: &Tree, entry: &Indexed, halves: &Halves) -> Result<()> {
+        let files = tree.files.join(&entry.path);
+        let inside = tree.inside.join(&entry.path);
         let dot = files.join(".git");
         let repository = if dot.is_dir() {
             dot
@@ -469,6 +464,15 @@ impl Examination<'_> {
         };
         if !repository.starts_with(&halves.admin) {
             self.commits_only_here(&repository, &inside)?;
+        }
+        let head = Git::new(Place::Repository(&repository), "rev-parse")
+            .args(["--verify", "HEAD"])
+            .run()?;
+        if Oid::from_answer("rev-parse", &head)? != entry.oid {
+            self.findings.reasons.push(Reason::Submodule {
+                path: inside.clone(),
+                why: "is at another commit".to_owned(),
+            });
         }
         for what in in_progress(&repository) {
             self.findings.reasons.push(Reason::Submodule {
@@ -572,6 +576,10 @@ fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 /// Resolves the dots of a path without asking the disk, because the path may
 /// describe a place that is empty now.
 fn simplify(path: &Path) -> PathBuf {
@@ -622,7 +630,12 @@ fn in_progress(admin: &Path) -> impl Iterator<Item = &'static str> {
     there.into_iter().map(|(_, what)| *what)
 }
 
-fn status(tree: &Tree) -> Result<Status> {
+/// Asks git what changed. A submodule finds its repository by the way from its
+/// home, so that git cannot follow when the worktree was put elsewhere. With
+/// submodules git only compares what is staged, and they are examined on their
+/// own.
+fn status(tree: &Tree, has_submodules: bool) -> Result<Status> {
+    let ignored = if has_submodules { "all" } else { "none" };
     let answer = Git::new(tree.place, "status")
         .args([
             "--porcelain=v2",
@@ -630,9 +643,12 @@ fn status(tree: &Tree) -> Result<Status> {
             "--untracked-files=all",
             "--ignored=matching",
         ])
-        .args(["--ignore-submodules=none", "--no-renames"])
+        .args([&format!("--ignore-submodules={ignored}"), "--no-renames"])
         .run_without_complaint()?;
     let mut status = Status::default();
+    if has_submodules {
+        status.changed = staged(tree.place)?;
+    }
     let mut parts = parts(&answer);
     while let Some(part) = parts.next() {
         let path = |fields: usize| {
@@ -654,11 +670,30 @@ fn status(tree: &Tree) -> Result<Status> {
             command: "status".to_owned(),
         })?);
     }
+    status.changed.sort();
+    status.changed.dedup();
     Ok(status)
+}
+
+/// The files that differ between the index and the commit.
+fn staged(place: Place) -> Result<Vec<PathBuf>> {
+    let answer = Git::new(place, "diff-index")
+        .args([
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ])
+        .run()?;
+    let names = parts(&answer).map(|name| PathBuf::from(OsStr::from_bytes(name)));
+    Ok(names.collect())
 }
 
 struct Indexed {
     path: PathBuf,
+    oid: Oid,
     is_link: bool,
     /// Whether git was told not to look at the file.
     is_skipped: bool,
@@ -669,8 +704,10 @@ fn index(place: Place) -> Result<Vec<Indexed>> {
     let entries = parts(&answer).map(|part| {
         let tab = part.iter().position(|byte| *byte == b'\t')?;
         let tag = *part.first()?;
+        let oid = part.get(2..tab)?.split(|byte| *byte == b' ').nth(1)?;
         Some(Indexed {
             path: PathBuf::from(OsString::from_vec(part.get(tab + 1..)?.to_vec())),
+            oid: Oid::parse(oid)?,
             is_link: part.get(2..)?.starts_with(b"160000 "),
             is_skipped: tag == b'S' || tag.is_ascii_lowercase(),
         })

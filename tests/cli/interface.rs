@@ -175,7 +175,7 @@ fn a_closed_pipe_ends_quietly() {
 fn sizes_are_measured_unless_told_otherwise() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
-    lab.write("work/node_modules/a.js", vec![b'x'; 200_000]);
+    lab.write("work/node_modules/a/a.js", vec![b'x'; 200_000]);
     let line = &lab.verdict("work").0;
     assert!(line["bytes"].as_u64().unwrap() > 200_000);
     assert!(line["build_directories"][0]["bytes"].as_u64().unwrap() >= 200_000);

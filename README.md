@@ -23,7 +23,7 @@ treebroom list ~/code
 ```
 shop  4 worktrees, 6 branches, fetched 2 hours ago
   done       shop-login [login]    1.2 GiB  all of it is in origin/main since 3f2a9c1d0
-  keep       shop-cart [cart]      640 MiB  2 commits only here
+  keep       shop-cart [cart]      640 MiB  2 commits not merged and only here
   keep       shop-pay [pay]         18 MiB  1 file ignored by git and only here: .env
                                             all of it is in origin/main since 77b01ce42
   forgotten  shop-search [search]  210 MiB  5 commits not merged, on a remote branch, unused for 94 days

@@ -529,7 +529,7 @@ impl Judge<'_> {
         let here = number(&arguments)?;
         let mut text = match here {
             0 => format!("{} not merged, on a remote branch", count(all, "commit")),
-            here if here == all => format!("{} only here", count(all, "commit")),
+            here if here == all => format!("{} not merged and only here", count(all, "commit")),
             here => format!("{} not merged, {here} only here", count(all, "commit")),
         };
         if branch.is_some_and(|branch| branch.upstream == Upstream::Gone) {
