@@ -19,18 +19,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        git: [v2.31.8, v2.34.8, v2.39.5, v2.43.7, v2.47.3, v2.51.2]
+        git: [v2.31.8, v2.34.8, v2.39.5, v2.43.7, v2.47.3, v2.56.1]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libexpat1-dev libssl-dev zlib1g-dev
       - run: git clone --quiet --depth 1 --branch "$VERSION" https://github.com/git/git "$RUNNER_TEMP/git"
         env:
           VERSION: ${{ matrix.git }}
-      - run: make -C "$RUNNER_TEMP/git" -j4 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 CFLAGS="-O2 -std=gnu17 -w" prefix="$HOME/git" install > /dev/null
+      - run: make -C "$RUNNER_TEMP/git" -j4 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_CURL=1 CFLAGS="-O2 -std=gnu17 -w" prefix="$HOME/git" install > /dev/null
       - run: echo "$HOME/git/bin" >> "$GITHUB_PATH"
       - run: test "$(git version)" = "git version ${VERSION#v}"
         env:
