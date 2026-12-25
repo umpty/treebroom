@@ -1,9 +1,9 @@
-use std::process::Command;
+//! Runs the real program on real repositories.
 
-#[test]
-fn prints_greeting() {
-    let binary = env!("CARGO_BIN_EXE_treebroom");
-    let output = Command::new(binary).output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "hello, world\n");
-}
+mod broken;
+mod hidden_work;
+mod interface;
+mod lab;
+mod merged;
+mod search;
+mod undo;

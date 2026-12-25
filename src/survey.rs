@@ -1,0 +1,187 @@
+//! The whole picture: every repository under some paths, judged.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::archive::{Kept, kept};
+use crate::discover::{Discovery, discover};
+use crate::error::{Error, Result};
+use crate::examine::Findings;
+use crate::measure::Sizes;
+use crate::parallel;
+use crate::processes::Processes;
+use crate::repository::{Choices, Linked, Repository, by_admin, seconds};
+use crate::signal::Signal;
+use crate::verdict::{Item, Rules, judge, look};
+
+#[derive(Debug)]
+pub(crate) struct Surveyed {
+    pub(crate) repository: Repository,
+    pub(crate) items: Vec<Item>,
+    /// What was removed and can come back.
+    pub(crate) kept: Vec<Kept>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Survey {
+    pub(crate) repositories: Vec<Surveyed>,
+    /// Worktrees whose repository is gone.
+    pub(crate) orphans: Vec<PathBuf>,
+    /// Directories that point to the worktree of another directory.
+    pub(crate) copies: Vec<(PathBuf, PathBuf)>,
+    pub(crate) problems: Vec<Error>,
+    pub(crate) notes: Vec<String>,
+}
+
+/// What to look at and how.
+#[derive(Debug)]
+pub(crate) struct Request<'a> {
+    pub(crate) paths: &'a [PathBuf],
+    pub(crate) choices: Choices,
+    pub(crate) sizes: Sizes,
+    pub(crate) idle_days: u64,
+}
+
+pub(crate) fn survey(
+    request: &Request,
+    signal: &Signal,
+    progress: impl Fn(usize, usize) + Sync,
+) -> Result<Survey> {
+    let discovery = discover(request.paths, signal)?;
+    let known = by_admin(&discovery.worktrees);
+    let Discovery {
+        repositories,
+        orphans,
+        mut problems,
+        not_entered,
+        ..
+    } = discovery;
+    let commons: Vec<PathBuf> = repositories.into_iter().collect();
+    let loaded = parallel::map(&commons, |common| {
+        let seen = known.get(common).map_or_default(Vec::as_slice);
+        Repository::load(common, seen, &request.choices)
+    });
+    let mut repositories = Vec::new();
+    for repository in loaded {
+        match repository {
+            Ok(repository) => repositories.push(repository),
+            Err(error) => problems.push(error),
+        }
+    }
+    signal.check()?;
+    let mut copies = Vec::new();
+    for repository in &repositories {
+        for (admin, seen) in known.get(&repository.common).into_iter().flatten() {
+            let home = repository
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.admin == *admin);
+            if let Some(home) = home.filter(|home| home.path != *seen && home.path.exists()) {
+                copies.push((seen.clone(), home.path.clone()));
+            }
+        }
+    }
+    let worktrees: Vec<(&Repository, &Linked)> = repositories
+        .iter()
+        .flat_map(|repository| {
+            repository
+                .worktrees
+                .iter()
+                .map(move |worktree| (repository, worktree))
+        })
+        .collect();
+    let done = AtomicUsize::new(0);
+    let look = |(repository, worktree): &(&Repository, &Linked)| {
+        if signal.check().is_err() {
+            return Findings::default();
+        }
+        let findings = look(repository, worktree, &worktree.halves(), request.sizes);
+        progress(done.fetch_add(1, Ordering::Relaxed) + 1, worktrees.len());
+        findings
+    };
+    let (processes, findings) = std::thread::scope(|scope| {
+        let processes = scope.spawn(Processes::look);
+        let findings = parallel::map(&worktrees, look);
+        (processes.join().unwrap_or_default(), findings)
+    });
+    signal.check()?;
+    let rules = Rules {
+        sizes: request.sizes,
+        idle_days: request.idle_days,
+        now: seconds(SystemTime::now()),
+    };
+    let mut findings = findings.into_iter();
+    let mut surveyed = Vec::new();
+    for repository in repositories {
+        signal.check()?;
+        let own = findings.by_ref().take(repository.worktrees.len()).collect();
+        let judged = judge(&repository, rules, &processes, own);
+        match judged.and_then(|items| Ok((items, kept(&repository.common)?))) {
+            Ok((items, kept)) => surveyed.push(Surveyed {
+                repository,
+                items,
+                kept,
+            }),
+            Err(error) => problems.push(error),
+        }
+    }
+    let mut notes: Vec<String> = not_entered
+        .iter()
+        .map(|path| {
+            format!(
+                "{} was not searched, it is another file system",
+                crate::text::quote(path)
+            )
+        })
+        .collect();
+    if let Some(reason) = processes.unknown {
+        notes.push(format!("nothing is known about running programs: {reason}"));
+    }
+    Ok(Survey {
+        repositories: surveyed,
+        orphans: orphans.into_iter().collect(),
+        copies,
+        problems,
+        notes,
+    })
+}
+
+/// Shows on a terminal how far the work is, once it takes long enough.
+#[derive(Debug)]
+pub(crate) struct Meter {
+    start: Instant,
+    shown: AtomicUsize,
+    is_wanted: bool,
+}
+
+impl Meter {
+    pub(crate) fn new(is_wanted: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            shown: AtomicUsize::new(0),
+            is_wanted,
+        }
+    }
+
+    pub(crate) fn show(&self, done: usize, all: usize) {
+        use std::io::Write;
+        const PATIENCE: Duration = Duration::from_millis(500);
+        if self.is_wanted && self.start.elapsed() > PATIENCE {
+            self.shown.store(1, Ordering::Relaxed);
+            _ = write!(
+                std::io::stderr(),
+                "\r\x1b[Kexamined {done} of {all} worktrees"
+            );
+        }
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if self.shown.load(Ordering::Relaxed) > 0 {
+            _ = write!(std::io::stderr(), "\r\x1b[K");
+        }
+    }
+}

@@ -1,0 +1,213 @@
+//! Removing what may go, one item at a time.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree};
+use crate::error::{Error, Result};
+use crate::examine::{Findings, Halves};
+use crate::git;
+use crate::measure::Sizes;
+use crate::processes::Processes;
+use crate::repository::{Linked, Repository, checked_out, seconds};
+use crate::text::quote;
+use crate::verdict::{Item, Removal, look};
+
+/// What became of one item.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    Removed {
+        /// Space that is free now.
+        freed: u64,
+        /// Space that is free once the undo copy is gone too.
+        kept: u64,
+    },
+    /// It stays, because it is no longer what it was when it was judged.
+    Left(String),
+}
+
+/// One run over any number of repositories.
+#[derive(Debug)]
+pub(crate) struct Run<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) processes: &'a Processes,
+}
+
+impl Run<'_> {
+    /// Removes an item. Whatever goes wrong puts it back.
+    pub(crate) fn remove(&self, repository: &Repository, item: &Item) -> Result<Outcome> {
+        let worktree = item.admin.as_ref().and_then(|admin| {
+            repository
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.admin == *admin)
+        });
+        if let Some(reason) = self.what_changed(repository, item, worktree)? {
+            return Ok(Outcome::Left(reason));
+        }
+        let mut commits = item.findings.visited.clone();
+        commits.extend(item.commit.clone());
+        let branch = match (&item.branch, &item.commit) {
+            (Some(name), Some(commit)) if removes_branch(item) => {
+                let log = repository.log(name)?;
+                commits.extend(
+                    log.into_iter()
+                        .flat_map(|entry| entry.old.into_iter().chain([entry.new])),
+                );
+                Some(PlannedBranch {
+                    name: name.clone(),
+                    commit: commit.clone(),
+                    log: repository
+                        .common
+                        .join("logs")
+                        .join(git::joined("refs/heads/", name)),
+                })
+            }
+            _ => None,
+        };
+        let has_files =
+            worktree.is_some_and(|worktree| worktree.state == crate::repository::State::Present);
+        let builds: u64 = item.builds.iter().map(|build| build.bytes).sum();
+        let bytes = item.findings.bytes.saturating_sub(builds);
+        let mut kept = Kept::begin(Plan {
+            common: &repository.common,
+            run: self.name,
+            time: seconds(SystemTime::now()),
+            worktree: worktree.map(|worktree| PlannedWorktree {
+                path: worktree.path.clone(),
+                admin: worktree.admin.clone(),
+                has_files,
+            }),
+            branch,
+            commits,
+            bytes: item.findings.bytes,
+        })?;
+        let taken = take(repository, item, worktree, &mut kept);
+        match taken {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                kept.restore()?;
+                return Ok(Outcome::Left(reason));
+            }
+            Err(error) => {
+                return Err(match kept.restore() {
+                    Ok(()) => error,
+                    Err(worse) => Error::Refused(format!(
+                        "{error}. It could not be put back: {worse}. It is kept in run {}",
+                        kept.run
+                    )),
+                });
+            }
+        }
+        let builds_paths: Vec<PathBuf> =
+            item.builds.iter().map(|build| build.path.clone()).collect();
+        kept.finish(&builds_paths, bytes)?;
+        Ok(Outcome::Removed {
+            freed: builds,
+            kept: bytes,
+        })
+    }
+
+    /// Looks once more, because the question may have been open for hours.
+    fn what_changed(
+        &self,
+        repository: &Repository,
+        item: &Item,
+        worktree: Option<&Linked>,
+    ) -> Result<Option<String>> {
+        if let Some(name) = item.branch.as_ref().filter(|_| removes_branch(item)) {
+            let own = worktree.map(|worktree| worktree.admin.as_path());
+            if checked_out(&repository.common, own)?.contains(name) {
+                return Ok(Some(
+                    "its branch is checked out elsewhere by now".to_owned(),
+                ));
+            }
+        }
+        let Some(worktree) = worktree else {
+            return Ok(None);
+        };
+        if worktree.admin.join("locked").exists() {
+            return Ok(Some("locked by now".to_owned()));
+        }
+        if let Some(user) = self.processes.using(&worktree.path) {
+            return Ok(Some(format!("in use by {user} by now")));
+        }
+        let now = look(repository, worktree, &worktree.halves(), Sizes::Skipped);
+        Ok(difference(&item.findings, &now))
+    }
+}
+
+fn removes_branch(item: &Item) -> bool {
+    matches!(item.removal, Removal::Branch | Removal::WorktreeAndBranch)
+}
+
+/// Takes the worktree away and examines it where nobody works in it any more.
+/// Only then the branch goes. Gives a reason when all of it has to come back.
+fn take(
+    repository: &Repository,
+    item: &Item,
+    worktree: Option<&Linked>,
+    kept: &mut Kept,
+) -> Result<Option<String>> {
+    if let Some(worktree) = worktree {
+        kept.take_worktree()?;
+        let halves = Halves {
+            files: kept.files(),
+            admin: kept.admin(),
+            home_files: worktree.path.clone(),
+            home_admin: worktree.admin.clone(),
+        };
+        let now = look(repository, worktree, &halves, Sizes::Skipped);
+        if let Some(difference) = difference(&item.findings, &now) {
+            return Ok(Some(difference));
+        }
+    }
+    kept.take_branch()?;
+    Ok(None)
+}
+
+/// Why an item is not what it was when it was judged.
+fn difference(before: &Findings, now: &Findings) -> Option<String> {
+    if let Some(reason) = now.reasons.first() {
+        return Some(format!("changed meanwhile: {reason}"));
+    }
+    if before.head != now.head || before.left_behind != now.left_behind {
+        return Some("changed meanwhile: its commit is another one".to_owned());
+    }
+    let paths = |findings: &Findings| -> Vec<PathBuf> {
+        findings
+            .builds
+            .iter()
+            .map(|build| build.path.clone())
+            .collect()
+    };
+    // Only what the plan named may be deleted.
+    let named = paths(before);
+    let new = paths(now).into_iter().find(|path| !named.contains(path))?;
+    Some(format!("changed meanwhile: {} is new", quote(new)))
+}
+
+/// Whether something was kept for longer than this many days.
+pub(crate) fn is_older(kept: &Kept, days: u64, now: u64) -> bool {
+    const DAY: u64 = 86_400;
+    now.saturating_sub(kept.record.time) >= days.saturating_mul(DAY)
+}
+
+/// The name of an item that is kept, for people.
+pub(crate) fn title(kept: &Kept, here: &Path) -> String {
+    let branch = kept
+        .record
+        .branch
+        .as_ref()
+        .map(|branch| quote(branch.name.name()));
+    match (&kept.record.worktree, branch) {
+        (Some(worktree), Some(branch)) => {
+            format!(
+                "{} [{branch}]",
+                crate::text::short(&worktree.path.path(), here)
+            )
+        }
+        (Some(worktree), None) => crate::text::short(&worktree.path.path(), here),
+        (None, branch) => format!("branch {}", branch.unwrap_or_default()),
+    }
+}
