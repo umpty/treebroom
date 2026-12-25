@@ -105,7 +105,7 @@ impl Lab {
     }
 
     pub(crate) fn settings(&self) -> PathBuf {
-        self.folder.path().join("gitconfig")
+        self.folder.path().join(".gitconfig")
     }
 
     pub(crate) fn path(&self, path: &str) -> PathBuf {
