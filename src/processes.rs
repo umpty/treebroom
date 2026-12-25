@@ -394,7 +394,7 @@ mod tests {
             process(own + 2, own + 1, "git-lfs"),
             process(own + 1, own, "git"),
             process(own + 3, 1, "vim"),
-            process(own + 4, 1, "com.apple.Virtualization.Virtua"),
+            process(own + 4, 1, "com.apple.Virtualization"),
         ]);
         let names: Vec<_> = left.iter().map(|process| &*process.name).collect();
         let expected = if cfg!(target_os = "macos") { 2 } else { 3 };
