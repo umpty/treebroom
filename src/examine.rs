@@ -465,7 +465,7 @@ impl Examination<'_> {
         if !repository.starts_with(&halves.admin) {
             self.commits_only_here(&repository, &inside)?;
         }
-        let head = Git::new(Place::Repository(&repository), "rev-parse")
+        let head = Git::new(without_files(&repository), "rev-parse")
             .args(["--verify", "HEAD"])
             .run()?;
         if Oid::from_answer("rev-parse", &head)? != entry.oid {
@@ -522,7 +522,7 @@ impl Examination<'_> {
     }
 
     fn commits_only_here(&mut self, repository: &Path, name: &Path) -> Result<()> {
-        let place = Place::Repository(repository);
+        let place = without_files(repository);
         let mut why = Vec::new();
         let answer = Git::new(place, "rev-list")
             .args([
@@ -578,6 +578,16 @@ fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// The repository of a submodule, for commands that need no files. Its settings
+/// name the place of the files at home, which may be empty now.
+fn without_files(repository: &Path) -> Place<'_> {
+    Place::Worktree {
+        admin: repository,
+        common: repository,
+        files: repository,
+    }
 }
 
 /// Resolves the dots of a path without asking the disk, because the path may
@@ -738,7 +748,7 @@ fn hidden_changes(tree: &Tree, index: &[Indexed]) -> Result<Vec<PathBuf>> {
     };
     let folder = tempfile::tempdir().map_err(Error::file(std::env::temp_dir()))?;
     let copy = folder.path().join("index");
-    fs::copy(admin.join("index"), &copy).map_err(Error::file(admin.join("index")))?;
+    copy_with_time(&admin.join("index"), &copy).map_err(Error::file(admin.join("index")))?;
     let with_copy = |name: &str| Git::new(tree.place, name).env("GIT_INDEX_FILE", &copy);
     for mark in ["--no-assume-unchanged", "--no-skip-worktree"] {
         with_copy("update-index")
@@ -758,6 +768,14 @@ fn hidden_changes(tree: &Tree, index: &[Indexed]) -> Result<Vec<PathBuf>> {
     Ok(names
         .map(|name| PathBuf::from(OsStr::from_bytes(name)))
         .collect())
+}
+
+/// Copies the index with its time. Git compares that with the time of a file to
+/// know when the same second can hide a change.
+fn copy_with_time(from: &Path, to: &Path) -> io::Result<()> {
+    let time = fs::metadata(from)?.modified()?;
+    fs::copy(from, to)?;
+    fs::File::options().write(true).open(to)?.set_modified(time)
 }
 
 /// Whether two regular files hold the same bytes.
