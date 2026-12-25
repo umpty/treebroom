@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 
@@ -65,7 +66,7 @@ pub(crate) struct Git {
 
 impl Git {
     pub(crate) fn new(place: Place, name: &str) -> Self {
-        let mut command = Command::new("git");
+        let mut command = Command::new(program());
         for (variable, _) in std::env::vars_os() {
             let bytes = variable.as_bytes();
             let kept = KEPT.iter().any(|kept| variable == *kept)
@@ -184,6 +185,24 @@ impl Git {
             _ => Err(Error::git(&name, &output.stderr, output.status)),
         }
     }
+}
+
+/// The program itself. On macOS `git` is a small one that searches for the real
+/// one each time, which takes longer than most commands.
+fn program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let output = Command::new("git").arg("--exec-path").output();
+        let folder = output
+            .map(|output| path(&output.stdout))
+            .unwrap_or_default();
+        let real = folder.join("git");
+        if folder.is_absolute() && real.is_file() {
+            real
+        } else {
+            PathBuf::from("git")
+        }
+    })
 }
 
 /// Runs a command in the repository and gives what it wrote.

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Result;
 use crate::examine::{Around, Build, Files, Findings, Halves, Reason, examine};
 use crate::git::{self, Git, Oid};
+use crate::graph::Graph;
 use crate::measure::Sizes;
 use crate::merged::{self, Merge};
 use crate::parallel;
@@ -113,6 +114,10 @@ struct Judge<'a> {
     merges: HashMap<Oid, Merge>,
     /// Commits that no branch, no remote branch and no tag leads to.
     unreachable: HashSet<Oid>,
+    /// The commits that no base has.
+    not_merged: Graph,
+    /// Those of them that no remote branch has either.
+    only_here: Graph,
 }
 
 /// Where a repository keeps the content of its large files.
@@ -181,7 +186,11 @@ pub(crate) fn judge(
         tips.extend(findings.left_behind.iter().cloned());
     }
     let tips = existing(repository, tips)?;
+    let place = repository.place();
+    let bases: Vec<&Oid> = repository.bases.iter().map(|base| &base.oid).collect();
     let judge = Judge {
+        not_merged: Graph::read(place, &tips, &bases, &[])?,
+        only_here: Graph::read(place, &tips, &bases, &["--not", "--remotes"])?,
         merges: merged::find(repository.place(), &repository.bases, &tips)?,
         unreachable: unreachable(repository, &tips)?,
         repository,
@@ -500,7 +509,7 @@ impl Judge<'_> {
                 Status::Unsure,
                 "its commits undo each other, so there is nothing to compare",
             )),
-            Some(Merge::No) | None => Ok(self.clean(self.open(oid, branch)?, used)),
+            Some(Merge::No) | None => Ok(self.clean(self.open(oid, branch), used)),
         }
     }
 
@@ -517,27 +526,15 @@ impl Judge<'_> {
     }
 
     /// Describes work that is not merged.
-    fn open(&self, oid: &Oid, branch: Option<&Branch>) -> Result<String> {
+    fn open(&self, oid: &Oid, branch: Option<&Branch>) -> String {
         if self.repository.bases.is_empty() {
-            return Ok("no branch to compare with, name one with --base".to_owned());
+            return "no branch to compare with, name one with --base".to_owned();
         }
-        let mut arguments: Vec<&OsStr> = ["--count"].map(OsStr::new).to_vec();
-        arguments.push(oid.as_ref());
-        arguments.push(OsStr::new("--not"));
-        arguments.extend(self.repository.bases.iter().map(|base| base.oid.as_ref()));
-        let number = |arguments: &[&OsStr]| -> Result<u64> {
-            let answer = git::run(self.repository.place(), "rev-list", arguments)?;
-            Ok(String::from_utf8_lossy(&answer)
-                .trim()
-                .parse()
-                .unwrap_or_default())
-        };
-        let all = number(&arguments)?;
+        let all = self.not_merged.count(oid);
         if !self.repository.has_remote() {
-            return Ok(format!("{} not merged", count(all, "commit")));
+            return format!("{} not merged", count(all, "commit"));
         }
-        arguments.push(OsStr::new("--remotes"));
-        let here = number(&arguments)?;
+        let here = self.only_here.count(oid);
         let mut text = match here {
             0 => format!("{} not merged, on a remote branch", count(all, "commit")),
             here if here == all => format!("{} not merged and only here", count(all, "commit")),
@@ -546,7 +543,7 @@ impl Judge<'_> {
         if branch.is_some_and(|branch| branch.upstream == Upstream::Gone) {
             text.push_str(", the remote branch is gone");
         }
-        Ok(text)
+        text
     }
 
     fn branch(&self, branch: &Branch) -> Result<Item> {

@@ -6,6 +6,7 @@
 //! changed is exactly as the branch left it, or contains the change of the
 //! branch without a remainder.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
@@ -13,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::error::{Error, Result};
 use crate::git::{self, Git, Oid, Place, parts};
+use crate::graph::Graph;
 use crate::parallel;
 use crate::repository::Base;
 
@@ -109,15 +111,14 @@ fn independent<'a>(place: Place, bases: &'a [Base]) -> Result<Vec<&'a Base>> {
 }
 
 fn find_in(place: Place, base: &Base, tips: &[Oid]) -> Result<Vec<Merge>> {
-    let outside = not_contained(place, base, tips)?;
-    let line = if outside.len() == tips.len() {
+    let graph = Graph::read(place, tips, &[&base.oid], &[])?;
+    let open: Vec<&Oid> = tips.iter().filter(|tip| graph.contains(tip)).collect();
+    let line = if open.len() == tips.len() {
         HashSet::new()
     } else {
         first_parents(place, base)?
     };
-    let open: Vec<Oid> = outside.iter().cloned().collect();
-    let work = parallel::map(&open, |tip| work(place, base, tip));
-    let work = work.into_iter().collect::<Result<Vec<_>>>()?;
+    let work = work(place, base, &graph, &open)?;
     let history = History::read(place, base, &work)?;
     let found = parallel::map(&work, |work| history.find(place, base, work));
     let mut found: HashMap<&Oid, Merge> = work
@@ -134,24 +135,6 @@ fn find_in(place: Place, base: &Base, tips: &[Oid]) -> Result<Vec<Merge>> {
     Ok(tips.iter().map(answer).collect())
 }
 
-/// The commits that are no part of the base.
-fn not_contained(place: Place, base: &Base, tips: &[Oid]) -> Result<HashSet<Oid>> {
-    if tips.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let input = format!("{}^{}\n", git::listed(tips), base.oid.as_str());
-    let answer = Git::new(place, "rev-list")
-        .args(["--stdin"])
-        .input(input)
-        .run()?;
-    let outside: HashSet<Oid> = git::lines(&answer).filter_map(Oid::parse).collect();
-    Ok(tips
-        .iter()
-        .filter(|tip| outside.contains(tip))
-        .cloned()
-        .collect())
-}
-
 /// The commits that the base itself pointed to.
 fn first_parents(place: Place, base: &Base) -> Result<HashSet<Oid>> {
     let answer = Git::new(place, "rev-list")
@@ -161,43 +144,81 @@ fn first_parents(place: Place, base: &Base) -> Result<HashSet<Oid>> {
     Ok(git::lines(&answer).filter_map(Oid::parse).collect())
 }
 
-fn work(place: Place, base: &Base, tip: &Oid) -> Result<Work> {
+/// Finds out what every tip changes since it left the base. Git compares all of
+/// them in one go, except those without a common history.
+fn work(place: Place, base: &Base, graph: &Graph, tips: &[&Oid]) -> Result<Vec<Work>> {
+    const FORM: [&str; 6] = [
+        "-r",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--ignore-submodules=none",
+    ];
+    let forks = parallel::map(tips, |tip| fork(place, base, graph, tip));
+    let forks = forks.into_iter().collect::<Result<Vec<_>>>()?;
+    // A commit with another one behind it is compared with that as its parent.
+    let pairs = tips.iter().zip(&forks).filter_map(|(tip, fork)| {
+        let fork = fork.as_ref()?;
+        Some(format!("{} {}\n", tip.as_str(), fork.as_str()))
+    });
+    let mut changes: HashMap<Oid, Changes> = HashMap::new();
+    let mut read = |answer: &[u8], first: Option<&Oid>| {
+        let current = RefCell::new(first.cloned());
+        let mut is_lost = false;
+        read_raw(
+            answer,
+            |oid| _ = current.replace(Some(oid)),
+            |path, before, after| match &*current.borrow() {
+                Some(tip) => {
+                    let changes = changes.entry(tip.clone()).or_default();
+                    changes.insert(path.to_vec(), (before, after));
+                }
+                None => is_lost = true,
+            },
+        )?;
+        if is_lost {
+            return Err(Error::Answer {
+                command: "diff-tree".to_owned(),
+            });
+        }
+        Ok(())
+    };
+    let answer = Git::new(place, "diff-tree")
+        .args(["--stdin"])
+        .args(FORM)
+        .input(pairs.collect::<String>())
+        .run()?;
+    read(&answer, None)?;
+    for (tip, _) in tips.iter().zip(&forks).filter(|(_, fork)| fork.is_none()) {
+        let answer = Git::new(place, "diff-tree")
+            .args(FORM)
+            .args([&empty_tree(place)?, *tip])
+            .run()?;
+        read(&answer, Some(tip))?;
+    }
+    let work = tips.iter().zip(forks).map(|(tip, fork)| Work {
+        tip: (*tip).clone(),
+        fork,
+        changes: changes.remove(*tip).unwrap_or_default(),
+    });
+    Ok(work.collect())
+}
+
+/// The last commit that a tip shares with the base.
+fn fork(place: Place, base: &Base, graph: &Graph, tip: &Oid) -> Result<Option<Oid>> {
+    let forks: Vec<&Oid> = graph.forks(tip).into_iter().collect();
+    if let [] | [_] = forks[..] {
+        return Ok(forks.first().map(|fork| (*fork).clone()));
+    }
     let output = Git::new(place, "merge-base")
         .args([&base.oid, tip])
         .output()?;
-    let fork = match output.status.code() {
-        Some(0) => Some(Oid::from_answer("merge-base", &output.stdout)?),
-        Some(1) => None,
-        _ => return Err(Error::git("merge-base", &output.stderr, output.status)),
-    };
-    let from = match &fork {
-        Some(fork) => fork.clone(),
-        None => empty_tree(place)?,
-    };
-    let answer = Git::new(place, "diff-tree")
-        .args([
-            "-r",
-            "-z",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "--ignore-submodules=none",
-        ])
-        .args([&from, tip])
-        .run()?;
-    let mut changes = Changes::new();
-    read_raw(
-        &answer,
-        |_| (),
-        |path, before, after| {
-            changes.insert(path.to_vec(), (before, after));
-        },
-    )?;
-    Ok(Work {
-        tip: tip.clone(),
-        fork,
-        changes,
-    })
+    match output.status.code() {
+        Some(0) => Oid::from_answer("merge-base", &output.stdout).map(Some),
+        Some(1) => Ok(None),
+        _ => Err(Error::git("merge-base", &output.stderr, output.status)),
+    }
 }
 
 fn empty_tree(place: Place) -> Result<Oid> {
@@ -289,7 +310,7 @@ impl History {
             log = log.args([format!("^{}", start.as_str())]);
         }
         let answer = log.args(["--"]).run()?;
-        let commits = std::cell::RefCell::new(Vec::new());
+        let commits = RefCell::new(Vec::new());
         let files = &mut history.files;
         read_raw(
             &answer,
