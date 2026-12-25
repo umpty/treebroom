@@ -116,9 +116,12 @@ pub(crate) fn survey(
     for repository in repositories {
         signal.check()?;
         let own = findings.by_ref().take(repository.worktrees.len()).collect();
-        let judged = judge(&repository, rules, &processes, own);
-        match judged.and_then(|items| Ok((items, kept(&repository.common)?))) {
-            Ok((items, kept)) => surveyed.push(Surveyed {
+        let kept = kept(&repository.common).unwrap_or_else(|error| {
+            problems.push(error);
+            Vec::new()
+        });
+        match judge(&repository, rules, &processes, own) {
+            Ok(items) => surveyed.push(Surveyed {
                 repository,
                 items,
                 kept,
