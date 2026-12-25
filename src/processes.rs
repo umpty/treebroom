@@ -264,6 +264,11 @@ fn opened(answer: &[u8]) -> Vec<Process> {
                 process.parent = String::from_utf8_lossy(value).parse().unwrap_or_default();
             }
             (b'c', Some(process)) => process.name = OsString::from_vec(unescape(value)),
+            // The system itself and its devices are most of the answer.
+            (b'n', Some(_))
+                if [&b"/System/"[..], b"/dev/"]
+                    .iter()
+                    .any(|start| value.starts_with(start)) => {}
             (b'n', Some(process)) if value.starts_with(b"/") => {
                 process
                     .open

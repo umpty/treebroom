@@ -172,14 +172,14 @@ pub(crate) fn judge(
     repository: &Repository,
     rules: Rules,
     processes: &Processes,
-    findings: Vec<Findings>,
+    findings: &[Findings],
 ) -> Result<Vec<Item>> {
     let mut tips: Vec<Oid> = repository
         .branches
         .iter()
         .map(|branch| branch.oid.clone())
         .collect();
-    for (worktree, findings) in repository.worktrees.iter().zip(&findings) {
+    for (worktree, findings) in repository.worktrees.iter().zip(findings) {
         if let Head::Detached(oid) = &worktree.head {
             tips.push(oid.clone());
         }
@@ -197,7 +197,7 @@ pub(crate) fn judge(
         rules,
         processes,
     };
-    let pairs: Vec<(&Linked, Findings)> = repository.worktrees.iter().zip(findings).collect();
+    let pairs: Vec<(&Linked, &Findings)> = repository.worktrees.iter().zip(findings).collect();
     let mut items = parallel::map(&pairs, |(worktree, findings)| {
         judge.worktree(worktree, findings)
     })
