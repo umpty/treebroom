@@ -52,7 +52,7 @@ impl Graph {
     }
 
     /// The commits at which the work of a tip leaves what was left out.
-    pub(crate) fn forks(&self, tip: &Oid) -> HashSet<&Oid> {
+    pub(crate) fn forks<'a>(&'a self, tip: &'a Oid) -> HashSet<&'a Oid> {
         self.below(tip).1
     }
 
