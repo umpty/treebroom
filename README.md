@@ -17,7 +17,8 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/tre
 ## Usage
 
 ```sh
-treebroom list ~/code
+cd ~/code
+treebroom list
 ```
 
 ```
@@ -33,17 +34,17 @@ shop  4 worktrees, 6 branches, fetched 2 hours ago
 It searches the directory for repositories and judges every worktree and branch in them. Nothing is changed. To see what would go, and then remove it:
 
 ```sh
-treebroom clean --dry-run ~/code
-treebroom clean ~/code
+treebroom clean --dry-run
+treebroom clean
 ```
 
 `clean` shows the plan and asks. In a script, `--yes` answers. And if it was a mistake:
 
 ```sh
-treebroom undo ~/code
+treebroom undo
 ```
 
-More examples:
+Every command also takes the directories to search. More examples:
 
 ```sh
 treebroom clean --forgotten --idle 90 ~/code
@@ -63,7 +64,7 @@ treebroom empty --older-than 7 ~/code
 - A stash that was made in it. A rebase, merge, cherry-pick, revert or bisect in progress.
 - Another repository inside it, however deep. Commits, stashes and files in its submodules.
 - Large files of Git LFS that the repository does not hold.
-- A lock, something mounted in it, or a running program that works in it.
+- A lock, something mounted in it, directories of another user, or a running program that works in it.
 - Anything that cannot be examined.
 
 ### What counts as merged
@@ -83,6 +84,10 @@ Directories that a build makes again, such as `node_modules` and `target`, are d
 - A program that uses a worktree is seen when it belongs to you and runs on the same system. One in a container is not.
 - After a squash the versions between the first and the last commit exist only in the undo copy.
 - `git log --all` shows the commits that are kept for undo.
+
+### Speed
+
+`list` on 200 worktrees of 1000 files in 10 repositories took between 1.2 and 1.8 seconds, the median of ten runs on several Linux workers of GitHub, and 6 MiB of memory. Large build directories take longer, because every file in them is measured. `--no-size` skips that.
 
 ## Configuration
 
