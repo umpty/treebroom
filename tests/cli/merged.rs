@@ -86,9 +86,11 @@ fn a_squash_into_files_that_others_changed_too() {
 fn a_rebase() {
     let lab = Lab::new();
     lab.worktree("work");
+    lab.write("work/deep/er/x.txt", "x\n");
+    lab.commit("work", "deep");
     lab.write("repo/other.txt", "other\n");
     lab.commit("repo", "other");
-    lab.git_in("repo", &["cherry-pick", "work~1", "work"]);
+    lab.git_in("repo", &["cherry-pick", "work~2", "work~1", "work"]);
     lab.verdict("work").is_done();
 }
 
@@ -181,6 +183,35 @@ fn a_change_that_undoes_main_is_not_merged() {
     lab.write("work/conf.txt", "conf\n");
     lab.commit("work", "back to how it was");
     lab.verdict("work").stays_because("not merged");
+}
+
+#[test]
+fn going_back_to_an_older_state_is_not_merged() {
+    let lab = Lab::new();
+    // Work that began earlier makes the program read the older history.
+    lab.worktree("older");
+    for text in ["middle\n", "newer\n"] {
+        lab.write("repo/conf.txt", text);
+        lab.commit("repo", text.trim());
+    }
+    lab.fresh_worktree("work");
+    lab.write("work/conf.txt", "middle\n");
+    lab.commit("work", "back to the middle");
+    lab.write("repo/other.txt", "other\n");
+    lab.commit("repo", "other");
+    lab.verdict("work").stays_because("not merged");
+}
+
+#[test]
+fn another_change_to_the_same_file_is_not_merged() {
+    let lab = Lab::new();
+    lab.fresh_worktree("work");
+    let text = lab.read("work/app.txt");
+    lab.write("work/app.txt", text.replace("\n30\n", "\nthirty\n"));
+    lab.commit("work", "thirty");
+    lab.write("repo/app.txt", text.replace("\n3\n", "\nthree\n"));
+    lab.commit("repo", "three");
+    assert_eq!(lab.verdict("work").status(), "unsure");
 }
 
 #[test]
@@ -332,6 +363,45 @@ fn another_base() {
     let answer = lab.run(&["list", "--base", "nope"]);
     assert_eq!(answer.code, Some(1));
     assert!(answer.err.contains("has no branch nope"), "{answer:?}");
+}
+
+#[test]
+fn what_a_colleague_merged_proves_nothing() {
+    let lab = Lab::new();
+    lab.worktree("work");
+    lab.git(&lab.root, &["clone", "--quiet", "server.git", "theirs"]);
+    lab.git_in(
+        "theirs",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "origin/work"],
+    );
+    lab.git_in("repo", &["remote", "add", "colleague", "../theirs"]);
+    lab.git_in("repo", &["fetch", "--quiet", "colleague"]);
+    lab.verdict("work").stays_because("not merged");
+    lab.verdict_with("work", &["--base", "colleague/main"])
+        .is_done();
+    lab.git_in("repo", &["remote", "rename", "colleague", "upstream"]);
+    lab.verdict("work").is_done();
+}
+
+#[test]
+fn a_worktree_of_a_long_lived_branch_is_never_forgotten() {
+    let lab = Lab::new();
+    lab.git_in(
+        "repo",
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "staging",
+            "../staging",
+            "main",
+        ],
+    );
+    lab.age("staging", 400);
+    lab.verdict("staging").stays_because("a long-lived branch");
+    lab.run(&["clean", "--yes", "--forgotten"]);
+    assert!(lab.path("staging").exists());
 }
 
 #[test]

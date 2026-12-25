@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-use crate::examine::{Around, Build, Files, Findings, Halves, examine};
+use crate::examine::{Around, Build, Files, Findings, Halves, Reason, examine};
 use crate::git::{self, Git, Oid};
 use crate::measure::Sizes;
 use crate::merged::{self, Merge};
@@ -76,6 +76,8 @@ pub(crate) struct Item {
     pub(crate) builds: Vec<Build>,
     /// When it was last used, in seconds since 1970.
     pub(crate) used: u64,
+    /// Whether nothing but files that git ignores keeps it.
+    pub(crate) has_only_ignored: bool,
     /// What was found in it, to compare with right before it goes.
     pub(crate) findings: Findings,
 }
@@ -142,6 +144,7 @@ pub(crate) fn look(
         disposable: &repository.disposable,
         large_files: &large_files,
         tables: repository.tables,
+        has_attributes: repository.has_attributes,
         sizes,
     };
     examine(halves, files, around)
@@ -276,6 +279,13 @@ impl Judge<'_> {
             decision.reason = format!("its directory is gone, {}", decision.reason);
             decision.status = Status::Broken;
         }
+        let has_only_ignored = decision.status == Status::Done
+            && !obstacles.is_empty()
+            && obstacles.len() == findings.reasons.len()
+            && findings
+                .reasons
+                .iter()
+                .all(|reason| matches!(reason, Reason::Ignored(_)));
         if obstacles.is_empty() {
             obstacles.push(decision.reason);
         } else {
@@ -300,6 +310,7 @@ impl Judge<'_> {
             bytes: (self.rules.sizes == Sizes::Measured).then_some(findings.bytes),
             builds: findings.builds.clone(),
             used: findings.used,
+            has_only_ignored,
             findings: findings.clone(),
         })
     }
@@ -350,7 +361,7 @@ impl Judge<'_> {
             .filter(|oid| self.unreachable.contains(oid) && !self.is_merged(oid));
         for oid in left {
             obstacles.push(format!(
-                "{} was made on a detached head and is in no branch",
+                "{} is in no branch, and only this worktree leads to it",
                 oid.short()
             ));
         }
@@ -401,7 +412,7 @@ impl Judge<'_> {
                     );
                 }
                 if let Some(reason) = self.stays(name) {
-                    return Ok(self.clean(reason.to_owned(), used));
+                    return Ok(Decision::new(Status::Keep, reason));
                 }
                 self.commits(&branch.oid, used, Some(branch))
             }
@@ -572,6 +583,7 @@ impl Judge<'_> {
             bytes: None,
             builds: Vec::new(),
             used,
+            has_only_ignored: false,
             findings: Findings::default(),
         })
     }

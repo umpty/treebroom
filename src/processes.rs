@@ -12,6 +12,8 @@ use crate::text::quote;
 #[derive(Debug, Default)]
 pub(crate) struct Processes {
     running: Vec<Process>,
+    /// Where this program was started, which is where the user is.
+    here: Option<PathBuf>,
     /// Why nothing is known, when nothing is.
     pub(crate) unknown: Option<String>,
 }
@@ -34,12 +36,15 @@ impl Processes {
         } else {
             from_lsof()
         };
+        let here = std::env::current_dir().ok();
         match looked {
             Ok(running) => Self {
+                here,
                 running: others(running),
                 unknown: None,
             },
             Err(message) => Self {
+                here,
                 running: Vec::new(),
                 unknown: Some(message),
             },
@@ -49,6 +54,13 @@ impl Processes {
     /// The first program that works in a directory or was started with a path
     /// in it.
     pub(crate) fn using(&self, directory: &Path) -> Option<String> {
+        if self
+            .here
+            .as_ref()
+            .is_some_and(|here| here.starts_with(directory))
+        {
+            return Some("this command".to_owned());
+        }
         let user = self.running.iter().find(|process| {
             process.open.iter().any(|path| path.starts_with(directory))
                 || names(&process.arguments, directory.as_os_str().as_bytes())
@@ -314,7 +326,7 @@ mod tests {
         assert_eq!(running[0].open, [Path::new("/a/na\u{ef}ve")]);
         let processes = Processes {
             running,
-            unknown: None,
+            ..Processes::default()
         };
         assert_eq!(
             processes.using(Path::new("/a")),

@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use crate::lab::Lab;
 
@@ -32,17 +33,30 @@ fn a_changed_file() {
 fn a_changed_file_that_looks_the_same_to_a_glance() {
     let lab = merged();
     let path = lab.path("work/conf.txt");
-    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    // Old enough that git does not look at the content for safety.
+    let time = SystemTime::now() - Duration::from_secs(5000);
+    let set_time = || {
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    set_time();
+    lab.git_in("work", &["update-index", "--refresh"]);
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let start = seconds();
+    while seconds() < start + 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     lab.write("work/conf.txt", "fonc\n");
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
+    set_time();
     for setting in [["core.trustctime", "false"], ["core.checkStat", "minimal"]] {
         lab.git_in("repo", &["config", setting[0], setting[1]]);
     }
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
     stays(&lab, "1 file changed: conf.txt");
 }
 
@@ -184,7 +198,17 @@ fn commits_that_a_detached_head_left_behind() {
     lab.write("work/more.txt", "more\n");
     lab.commit("work", "more");
     lab.git_in("work", &["checkout", "--quiet", "work"]);
-    stays(&lab, "was made on a detached head and is in no branch");
+    stays(&lab, "is in no branch, and only this worktree leads to it");
+}
+
+#[test]
+fn a_reference_of_its_own() {
+    let lab = merged();
+    lab.write("work/more.txt", "more\n");
+    lab.commit("work", "more");
+    lab.git_in("work", &["update-ref", "refs/worktree/mine", "HEAD"]);
+    lab.git_in("work", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    stays(&lab, "is in no branch, and only this worktree leads to it");
 }
 
 #[test]
@@ -248,6 +272,21 @@ fn a_branch_that_a_rebase_elsewhere_returns_to() {
     lab.git_in("repo", &["update-ref", "refs/heads/work", "main"]);
     lab.verdict("work")
         .stays_because("a rebase or bisect elsewhere goes back to the branch");
+}
+
+#[test]
+fn a_branch_in_two_worktrees() {
+    let lab = merged();
+    lab.git_in(
+        "repo",
+        &["worktree", "add", "--quiet", "--force", "../second", "work"],
+    );
+    for name in ["work", "second"] {
+        lab.verdict(name)
+            .stays_because("its branch is checked out elsewhere too");
+    }
+    lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    assert!(lab.has_branch("work"));
 }
 
 #[test]
@@ -360,7 +399,7 @@ fn a_stash_in_a_submodule() {
 
 /// Stands in for git-lfs: git stores a pointer, and the content lies in the
 /// repository only when `store` does so.
-fn with_large_file(store: &str) -> Lab {
+fn with_large_file(attributes: &str, store: &str) -> Lab {
     let lab = Lab::new();
     let script = lab.path("clean.sh");
     let content = format!(
@@ -377,7 +416,8 @@ fn with_large_file(store: &str) -> Lab {
         "repo",
         &["config", "filter.lfs.clean", &script.to_string_lossy()],
     );
-    lab.write("repo/.gitattributes", "*.bin filter=lfs -text\n");
+    lab.write(&format!("repo/{attributes}"), "*.bin filter=lfs -text\n");
+    lab.write("repo/other.txt", "other\n");
     lab.commit("repo", "attributes");
     lab.fresh_worktree("work");
     lab.write("work/big.bin", "large content\n");
@@ -389,7 +429,7 @@ fn with_large_file(store: &str) -> Lab {
 
 #[test]
 fn a_large_file_whose_content_is_nowhere_else() {
-    let lab = with_large_file("");
+    let lab = with_large_file(".gitattributes", "");
     assert!(
         lab.git_in("work", &["show", "HEAD:big.bin"])
             .contains("oid sha256:")
@@ -398,8 +438,14 @@ fn a_large_file_whose_content_is_nowhere_else() {
 }
 
 #[test]
+fn a_large_file_by_attributes_that_are_not_in_git() {
+    let lab = with_large_file(".git/info/attributes", "");
+    stays(&lab, "1 file of LFS only here: big.bin");
+}
+
+#[test]
 fn a_large_file_that_the_repository_holds() {
-    let lab = with_large_file("mkdir -p \"$d\"\ncp \"$f\" \"$d/$h\"");
+    let lab = with_large_file(".gitattributes", "mkdir -p \"$d\"\ncp \"$f\" \"$d/$h\"");
     lab.verdict("work").is_done();
     assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
     assert!(!lab.path("work").exists());
@@ -433,6 +479,22 @@ fn a_program_that_uses_it() {
     sleeper.wait().unwrap();
     verdict.stays_because("in use by sleep");
     assert!(is_there, "{answer:?}");
+}
+
+#[test]
+fn the_directory_the_user_is_in() {
+    let lab = merged();
+    for directory in ["work", "work/node_modules"] {
+        fs::create_dir_all(lab.path(directory)).unwrap();
+        let answer = lab.run_in(directory, &["clean", "--yes"]);
+        assert!(answer.err.contains("nothing may go"), "{answer:?}");
+        assert!(
+            lab.run_in(directory, &["list"])
+                .out
+                .contains("in use by this command")
+        );
+    }
+    lab.verdict("work").is_done();
 }
 
 #[test]

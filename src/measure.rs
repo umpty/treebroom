@@ -56,6 +56,15 @@ pub(crate) struct Walk {
     pub(crate) repositories: Vec<PathBuf>,
     /// Places where another file system is mounted.
     pub(crate) mounts: Vec<PathBuf>,
+    /// The topmost directories that this user may not empty.
+    pub(crate) foreign: Vec<PathBuf>,
+}
+
+/// Whether a directory belongs to somebody else, so that nothing in it can be
+/// deleted. Containers that run as root leave such directories behind.
+pub(crate) fn is_foreign(metadata: &fs::Metadata) -> bool {
+    let user = rustix::process::geteuid();
+    metadata.is_dir() && !user.is_root() && metadata.uid() != user.as_raw()
 }
 
 /// Whether to look at every file, or only at the directories.
@@ -72,8 +81,11 @@ pub(crate) fn walk(root: &Path, sizes: Sizes, skip: &HashSet<PathBuf>) -> Result
     let metadata = fs::symlink_metadata(root).map_err(Error::file(root))?;
     let device = metadata.dev();
     walk.space.add(&metadata);
-    let mut waiting = vec![root.to_owned()];
-    while let Some(directory) = waiting.pop() {
+    if is_foreign(&metadata) {
+        walk.foreign.push(root.to_owned());
+    }
+    let mut waiting = vec![(root.to_owned(), is_foreign(&metadata))];
+    while let Some((directory, is_in_foreign)) = waiting.pop() {
         let entries = fs::read_dir(&directory).map_err(Error::file(&directory))?;
         for entry in entries {
             let entry = entry.map_err(Error::file(&directory))?;
@@ -100,7 +112,11 @@ pub(crate) fn walk(root: &Path, sizes: Sizes, skip: &HashSet<PathBuf>) -> Result
             }
             walk.space.add(&metadata);
             if kind.is_dir() {
-                waiting.push(path);
+                let is_foreign = is_foreign(&metadata);
+                if is_foreign && !is_in_foreign {
+                    walk.foreign.push(path.clone());
+                }
+                waiting.push((path, is_foreign || is_in_foreign));
             }
         }
     }

@@ -233,6 +233,55 @@ fn a_branch_that_is_checked_out_again() {
 }
 
 #[test]
+fn a_repository_that_moved_since() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    fs::rename(lab.path("repo"), lab.path("moved")).unwrap();
+    let answer = lab.run_in("moved", &["undo"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worktree_on_another_file_system() {
+    use std::os::unix::fs::MetadataExt;
+    let lab = Lab::new();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let device = |path: &std::path::Path| fs::metadata(path).unwrap().dev();
+    assert_ne!(
+        device(other.path()),
+        device(&lab.root),
+        "the test needs two file systems"
+    );
+    let path = other.path().join("work");
+    let name = path.to_str().unwrap();
+    lab.git_in(
+        "repo",
+        &["worktree", "add", "--quiet", "-b", "work", name, "main"],
+    );
+    fs::write(path.join("x.txt"), "x\n").unwrap();
+    lab.git(&path, &["add", "x.txt"]);
+    lab.git(&path, &["commit", "--quiet", "--message", "x"]);
+    lab.git_in(
+        "repo",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
+    );
+    let before = snapshot(&path);
+    for step in [&["undo"][..], &["empty", "--yes"]] {
+        assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+        assert_eq!(lab.run(step).code, Some(0));
+        if step[0] == "undo" {
+            assert_eq!(snapshot(&path), before);
+        }
+    }
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn a_run_that_was_killed_at_any_step() {
     // The states between two steps, made by undoing the later ones by hand.
     for step in 0..4 {
@@ -292,6 +341,90 @@ fn a_run_that_was_killed_at_any_step() {
         assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
         assert_eq!(lab.git_in("repo", &["for-each-ref", "refs/treebroom"]), "");
     }
+}
+
+#[test]
+fn a_record_of_another_version_is_left_alone() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let folder = lab.path("repo/.git/treebroom");
+    let entries = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let record = entries
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|end| end == "json"));
+    let record = record.unwrap();
+    let content = fs::read_to_string(&record).unwrap();
+    for wrong in [
+        content.replace("\"version\":1", "\"version\":2"),
+        "nonsense".to_owned(),
+    ] {
+        fs::write(&record, &wrong).unwrap();
+        let before = snapshot(&folder);
+        for arguments in [
+            &["undo"][..],
+            &["empty", "--yes"],
+            &["clean", "--yes", "--undo-days", "0"],
+        ] {
+            let answer = lab.run(arguments);
+            assert_eq!(answer.code, Some(1), "{answer:?}");
+            assert!(answer.err.contains(".1.json"), "{answer:?}");
+        }
+        assert_eq!(snapshot(&folder), before);
+    }
+}
+
+#[test]
+fn what_a_killed_run_left_before_its_record_goes() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let strays = [
+        "20250101-000000.1.log",
+        "20250101-000000.1.copy",
+        ".record-x",
+    ];
+    for name in strays {
+        lab.write(&format!("repo/.git/treebroom/{name}"), "x");
+    }
+    lab.write("repo/.git/treebroom/20250101-000000.1.files/mine.txt", "x");
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    let mut left: Vec<_> = fs::read_dir(lab.path("repo/.git/treebroom"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["20250101-000000.1.files", "lock"]);
+}
+
+#[test]
+fn an_undo_that_was_killed_goes_on() {
+    let lab = furnished();
+    let log = lab.read("repo/.git/logs/refs/heads/work");
+    let commit = lab.git_in("work", &["rev-parse", "HEAD"]);
+    lab.run(&CLEAN);
+    // The first step of an undo, and nothing after it.
+    let message = "branch: brought back by treebroom";
+    let nothing = "0".repeat(40);
+    let arguments = [
+        "update-ref",
+        "--create-reflog",
+        "-m",
+        message,
+        "refs/heads/work",
+        &commit,
+        &nothing,
+    ];
+    lab.git_in("repo", &arguments);
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    assert_eq!(lab.read("repo/.git/logs/refs/heads/work"), log);
+    assert_eq!(
+        lab.git_in("repo", &["config", "branch.work.description"]),
+        "a = b\nsecond line"
+    );
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
 }
 
 #[test]

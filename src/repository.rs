@@ -60,6 +60,8 @@ pub(crate) struct Repository {
     pub(crate) disposable: Vec<String>,
     /// Whether references are kept in tables instead of files.
     pub(crate) tables: bool,
+    /// Whether files outside the worktrees set attributes.
+    pub(crate) has_attributes: bool,
     /// When the remote branches were last brought up to date.
     pub(crate) fetched: Option<u64>,
     keep: Vec<String>,
@@ -162,6 +164,22 @@ impl Config {
         })
     }
 
+    /// The remotes that finished work goes to. What a colleague merged into a
+    /// remote of their own says nothing about this repository.
+    fn main_remotes(&self) -> Vec<&[u8]> {
+        let chosen = self.last("checkout.defaultremote").map(OsStr::as_bytes);
+        let names = [Some(&b"origin"[..]), Some(b"upstream"), chosen];
+        let all: Vec<&[u8]> = self.remotes().collect();
+        let main = all
+            .iter()
+            .copied()
+            .filter(|remote| names.contains(&Some(remote)));
+        match (main.collect::<Vec<_>>(), &all[..]) {
+            (main, [only]) if main.is_empty() => vec![only],
+            (main, _) => main,
+        }
+    }
+
     fn is_mirror(&self) -> bool {
         self.0.iter().any(|(key, values)| {
             key.starts_with(b"remote.")
@@ -221,6 +239,7 @@ impl Repository {
             disposable: patterns(&choices.disposable, &config, "treebroom.disposable"),
             keep: patterns(&choices.keep, &config, "treebroom.keep"),
             tables,
+            has_attributes: has_attributes(common),
             fetched: modified(&common.join("FETCH_HEAD")),
             config,
             remote_branches: HashSet::new(),
@@ -233,7 +252,10 @@ impl Repository {
     /// Without a repository named, git refuses one that belongs to somebody
     /// else, whose settings could run any program.
     pub(crate) fn check_owner(common: &Path) -> Result<()> {
-        git::run(Place::Directory(common), "rev-parse", ["--git-common-dir"]).map(drop)
+        // The exceptions of the user name the files, not what git keeps.
+        let files = common.parent().filter(|_| common.ends_with(".git"));
+        let place = Place::Directory(files.unwrap_or(common));
+        git::run(place, "rev-parse", ["--git-common-dir"]).map(drop)
     }
 
     pub(crate) fn place(&self) -> Place<'_> {
@@ -327,7 +349,7 @@ impl Repository {
             let default = self.config.last("init.defaultbranch").map(OsStr::to_owned);
             let common_names = MERGED_INTO.iter().map(OsString::from).chain(default);
             let common_names: Vec<OsString> = common_names.collect();
-            for remote in self.config.remotes() {
+            for remote in self.config.main_remotes() {
                 let remote = OsStr::from_bytes(remote);
                 let mut head = OsString::from(remote);
                 head.push("/HEAD");
@@ -419,6 +441,19 @@ impl Repository {
         }
         reflog::read(&self.common.join("logs").join(name))
     }
+}
+
+/// The places next to `.gitattributes` where git looks for attributes. A git
+/// that is too old to name them may use any.
+fn has_attributes(common: &Path) -> bool {
+    let is_missing = |variable: &str| {
+        let answer = git::run(Place::Repository(common), "var", [variable]);
+        answer.is_ok_and(|path| !git::path(&path).exists())
+    };
+    let has_none = ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]
+        .into_iter()
+        .all(is_missing);
+    !has_none || common.join("info/attributes").exists()
 }
 
 fn patterns(chosen: &[String], config: &Config, name: &str) -> Vec<String> {

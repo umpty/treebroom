@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::discover::KEPT_BESIDE;
 use crate::error::{Error, Result};
 use crate::git::{self, Git, Oid, Place};
+use crate::reflog;
 use crate::repository::checked_out;
 use crate::text::quote;
 
@@ -26,6 +27,11 @@ const FILES: &str = "files";
 /// going up two directories.
 const ADMIN: &str = "admin";
 const BRANCH_LOG: &str = "log";
+const LOG_COPY: &str = "copy";
+/// The start of the name of a record that is being written.
+const HALF_WRITTEN: &str = ".record-";
+/// What the log of a branch says that was brought back.
+const BROUGHT_BACK: &str = "branch: brought back by treebroom";
 const VERSION: u32 = 1;
 
 /// Bytes that are text most of the time.
@@ -112,6 +118,7 @@ pub(crate) struct Kept {
     pub(crate) common: PathBuf,
     pub(crate) run: String,
     number: u64,
+    has_taken_branch: bool,
     pub(crate) record: Record,
 }
 
@@ -126,7 +133,10 @@ impl Lock {
         let path = folder.join("lock");
         let file = fs::File::create(&path).map_err(Error::file(&path))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self(file)),
+            Ok(()) => {
+                sweep(&folder)?;
+                Ok(Self(file))
+            }
             Err(fs::TryLockError::WouldBlock) => Err(Error::Refused(format!(
                 "another treebroom is at work in {}",
                 quote(common)
@@ -134,6 +144,23 @@ impl Lock {
             Err(fs::TryLockError::Error(error)) => Err(Error::file(path)(error)),
         }
     }
+}
+
+/// Removes the small files of a program that was killed before it wrote its
+/// record. A worktree is never among them, because its record comes first.
+fn sweep(folder: &Path) -> Result<()> {
+    for entry in fs::read_dir(folder).map_err(Error::file(folder))? {
+        let entry = entry.map_err(Error::file(folder))?;
+        let (path, name) = (entry.path(), entry.file_name());
+        let has_record = path.with_extension(RECORD).exists();
+        let end = path.extension().unwrap_or_default();
+        let is_small = [BRANCH_LOG, LOG_COPY].iter().any(|kind| end == *kind);
+        let is_half_written = name.as_bytes().starts_with(HALF_WRITTEN.as_bytes());
+        if (is_small && !has_record) || is_half_written {
+            fs::remove_file(&path).map_err(Error::file(&path))?;
+        }
+    }
+    Ok(())
 }
 
 fn private_folder(path: &Path) -> Result<()> {
@@ -233,6 +260,7 @@ impl Kept {
             common: plan.common.to_owned(),
             run: plan.run.to_owned(),
             number,
+            has_taken_branch: false,
             record: Record {
                 version: VERSION,
                 time: plan.time,
@@ -260,7 +288,9 @@ impl Kept {
         let path = self.part(RECORD);
         let folder = self.common.join(FOLDER);
         let write = || -> io::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            let mut file = tempfile::Builder::new()
+                .prefix(HALF_WRITTEN)
+                .tempfile_in(&folder)?;
             serde_json::to_writer(&mut file, &self.record)?;
             file.flush()?;
             file.as_file().sync_all()?;
@@ -354,7 +384,7 @@ impl Kept {
     }
 
     /// Deletes the branch, if it still points to the same commit.
-    pub(crate) fn take_branch(&self) -> Result<()> {
+    pub(crate) fn take_branch(&mut self) -> Result<()> {
         let Some(branch) = &self.record.branch else {
             return Ok(());
         };
@@ -365,6 +395,7 @@ impl Kept {
             .args(["--no-deref", "-d"])
             .args([&reference, OsStr::new(&branch.commit)])
             .run()?;
+        self.has_taken_branch = true;
         if !branch.settings.is_empty() {
             // Settings that stay behind do no harm.
             _ = Git::new(place, "config")
@@ -388,6 +419,15 @@ impl Kept {
             delete(&files.join(build))?;
         }
         Ok(())
+    }
+
+    /// Undoes a removal that did not come to its end. A branch that was not
+    /// taken yet belongs to whoever changed it.
+    pub(crate) fn put_back(&mut self) -> Result<()> {
+        if !self.has_taken_branch {
+            self.record.branch = None;
+        }
+        self.restore()
     }
 
     /// Brings back whatever of it is not where it was. Works from every state
@@ -419,7 +459,8 @@ impl Kept {
         };
         if self.record.state == Stage::Kept && is_away {
             for build in &worktree.builds {
-                delete(&files.join(build.path()))?;
+                // What a killed run left of it does no harm if it stays.
+                _ = delete(&files.join(build.path()));
             }
         }
         let home = worktree.path.path();
@@ -436,12 +477,12 @@ impl Kept {
             fs::rename(&files, &home).map_err(Error::file(&home))?;
         }
         if worktree.had_files {
-            let answer = git::run(
-                Place::Directory(&home),
-                "rev-parse",
-                ["--path-format=absolute", "--git-common-dir"],
-            )?;
-            if fs::canonicalize(git::path(&answer)).ok() != fs::canonicalize(&self.common).ok() {
+            // The repository may have moved since.
+            if !self.is_known(&home) {
+                let place = Place::Repository(&self.common);
+                git::run(place, "worktree", [OsStr::new("repair"), home.as_os_str()])?;
+            }
+            if !self.is_known(&home) {
                 return Err(Error::Refused(format!(
                     "{} is back, but git takes it for another repository",
                     quote(&home)
@@ -449,6 +490,16 @@ impl Kept {
             }
         }
         self.forget()
+    }
+
+    /// Whether git finds this repository from the files of a worktree.
+    fn is_known(&self, files: &Path) -> bool {
+        let arguments = ["--path-format=absolute", "--git-common-dir"];
+        let answer = git::run(Place::Directory(files), "rev-parse", arguments);
+        let found = answer
+            .ok()
+            .and_then(|answer| fs::canonicalize(git::path(&answer)).ok());
+        found.is_some() && found == fs::canonicalize(&self.common).ok()
     }
 
     /// Finds another name for the directory git keeps for a worktree, because
@@ -499,28 +550,25 @@ impl Kept {
             )));
         }
         let reference = git::joined("refs/heads/", &name);
-        let output = Git::new(place, "rev-parse")
-            .args(["--verify", "--quiet", "--end-of-options"])
-            .args([&reference])
-            .output()?;
-        if output.status.success() {
-            if git::path(&output.stdout).as_os_str() == branch.commit.as_str() {
-                return Ok(());
-            }
+        let found = git::branch_commit(&self.common, &name)?;
+        if found
+            .as_ref()
+            .is_some_and(|commit| commit.as_str() != branch.commit)
+        {
             return Err(Error::Refused(format!(
                 "a newer branch is named {} too, rename it first",
                 quote(&name)
             )));
         }
-        let nothing = "0".repeat(branch.commit.len());
-        Git::new(place, "update-ref")
-            .args(["--create-reflog", "-m", "branch: brought back by treebroom"])
-            .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
-            .run()?;
-        let log = self.common.join("logs").join(&reference);
-        if exists(&self.part(BRANCH_LOG)) && log.is_file() {
-            fs::copy(self.part(BRANCH_LOG), &log).map_err(Error::file(&log))?;
+        // What follows is repeated when an undo was killed on the way.
+        if found.is_none() {
+            let nothing = "0".repeat(branch.commit.len());
+            Git::new(place, "update-ref")
+                .args(["--create-reflog", "-m", BROUGHT_BACK])
+                .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
+                .run()?;
         }
+        self.restore_log(&self.common.join("logs").join(&reference))?;
         let there = settings(&self.common, &name)?;
         for (key, value) in branch
             .settings
@@ -539,6 +587,20 @@ impl Kept {
             )?;
         }
         Ok(())
+    }
+
+    /// Puts the old log of a branch in the place of the one that began when it
+    /// was brought back.
+    fn restore_log(&self, log: &Path) -> Result<()> {
+        let old = self.part(BRANCH_LOG);
+        let entries = reflog::read(log)?;
+        let is_new = |entry: &reflog::Entry| entry.message == BROUGHT_BACK.as_bytes();
+        if !(exists(&old) && entries.len() == 1 && entries.iter().all(is_new)) {
+            return Ok(());
+        }
+        let copy = self.part(LOG_COPY);
+        fs::copy(&old, &copy).map_err(Error::file(&copy))?;
+        fs::rename(&copy, log).map_err(Error::file(log))
     }
 
     /// Deletes for good what is still kept.
@@ -560,7 +622,7 @@ impl Kept {
             "update-ref",
             ["-d", &reference],
         )?;
-        for kind in [BRANCH_LOG, RECORD] {
+        for kind in [BRANCH_LOG, LOG_COPY, RECORD] {
             let path = self.part(kind);
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -612,6 +674,7 @@ pub(crate) fn kept(common: &Path) -> Result<Vec<Kept>> {
             common: common.to_owned(),
             run: run.to_owned(),
             number,
+            has_taken_branch: false,
             record,
         });
     }

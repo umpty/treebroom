@@ -1,7 +1,8 @@
 //! Options, output and exit codes.
 
 use std::fs;
-use std::process::Stdio;
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdout, Stdio};
 
 use crate::lab::{Answer, Lab, snapshot};
 
@@ -123,6 +124,24 @@ fn a_plan_names_what_the_run_removes() {
 }
 
 #[test]
+fn a_summary_tells_what_ignored_files_hold_back() {
+    let lab = Lab::new();
+    for name in ["one", "two", "three"] {
+        lab.squashed_worktree(name);
+        lab.write(&format!("{name}/dist/app.js"), "x\n");
+    }
+    lab.write("three/mine.txt", "mine\n");
+    let hint = "0 worktrees and 0 branches may go. Only ignored files keep 2 more worktrees, --disposable names those that may go";
+    let answer = lab.run(&["list"]);
+    assert!(answer.err.contains(hint), "{answer:?}");
+    let answer = lab.run(&["list", "--disposable", "dist"]);
+    assert!(
+        answer.err.contains("2 worktrees and 2 branches of"),
+        "{answer:?}"
+    );
+}
+
+#[test]
 fn quiet_leaves_only_errors() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
@@ -210,38 +229,154 @@ fn a_git_that_is_missing_or_too_old() {
     assert!(answer.err.contains("git 2.17.1 is too old"), "{answer:?}");
 }
 
-/// Runs in a terminal of its own, made by the script program of the system.
-fn in_a_terminal(lab: &Lab, keys: &str) -> String {
-    let program = env!("CARGO_BIN_EXE_treebroom");
-    let mut script = lab.command("script", &lab.path("repo"));
-    if cfg!(target_os = "macos") {
-        script.args(["-q", "/dev/null", program, "clean"]);
-    } else {
-        script.args(["-qec", &format!("{program} clean"), "/dev/null"]);
-    }
-    let mut child = script
-        .stdin(Stdio::piped())
+#[test]
+fn output_that_nobody_reads_does_not_hide_a_run() {
+    let lab = Lab::new();
+    lab.squashed_worktree("one");
+    lab.squashed_worktree("two");
+    let mut child = lab
+        .program("repo")
+        .args(["clean", "--yes"])
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    std::io::Write::write_all(&mut stdin, keys.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    drop(stdin);
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    drop(child.stdout.take());
+    let answer = Answer::new(&child.wait_with_output().unwrap());
+    assert_eq!(answer.code, Some(1));
+    assert!(
+        answer.err.contains("stopped, because the output"),
+        "{answer:?}"
+    );
+    assert!(
+        answer.err.contains("undo with: treebroom undo"),
+        "{answer:?}"
+    );
+    assert!(!lab.path("one").exists() && lab.path("two").exists());
+}
+
+/// A question that is open in a terminal, made by the script program of the
+/// system.
+struct Question {
+    child: Child,
+    screen: ChildStdout,
+    text: String,
+}
+
+impl Question {
+    fn new(lab: &Lab) -> Self {
+        let program = env!("CARGO_BIN_EXE_treebroom");
+        let mut script = lab.command("script", &lab.path("repo"));
+        if cfg!(target_os = "macos") {
+            script.args(["-q", "/dev/null", program, "clean"]);
+        } else {
+            script.args(["-qec", &format!("exec {program} clean"), "/dev/null"]);
+        }
+        script.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = script.spawn().unwrap();
+        let mut screen = child.stdout.take().unwrap();
+        let mut text = String::new();
+        let mut byte = [0];
+        while !text.contains("[y/N]") {
+            screen.read_exact(&mut byte).unwrap();
+            text.push(char::from(byte[0]));
+        }
+        Self {
+            child,
+            screen,
+            text,
+        }
+    }
+
+    fn answer(mut self, keys: &str) -> (Option<i32>, String) {
+        let mut stdin = self.child.stdin.take().unwrap();
+        stdin.write_all(keys.as_bytes()).unwrap();
+        let mut rest = Vec::new();
+        self.screen.read_to_end(&mut rest).unwrap();
+        let status = self.child.wait().unwrap();
+        drop(stdin);
+        self.text.push_str(&String::from_utf8_lossy(&rest));
+        (status.code(), self.text)
+    }
 }
 
 #[test]
 fn asks_in_a_terminal() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
-    for keys in ["n\n", "\n", "yikes\n"] {
-        let text = in_a_terminal(&lab, keys);
+    for (keys, code) in [("n\n", 1), ("\n", 1), ("yikes\n", 1), ("\u{3}", 130)] {
+        let (found, text) = Question::new(&lab).answer(keys);
+        assert_eq!(found, Some(code), "{keys:?}: {text}");
         assert!(text.contains("Remove 1 worktree and 1 branch of"), "{text}");
-        assert!(text.contains("nothing was changed"), "{text}");
+        assert_eq!(text.contains("nothing was changed"), code == 1, "{text}");
         assert!(lab.path("work").exists());
     }
-    let text = in_a_terminal(&lab, "y\n");
+    let (code, text) = Question::new(&lab).answer("y\n");
+    assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("undo with: treebroom undo --run"), "{text}");
     assert!(!lab.path("work").exists());
+}
+
+#[test]
+fn what_happens_while_the_question_is_open() {
+    type Change = fn(&Lab);
+    let changes: [(Change, &str); 6] = [
+        (
+            |lab| lab.write("work/mine.txt", "mine\n"),
+            "1 file not in git: mine.txt",
+        ),
+        (
+            |lab| _ = lab.git_in("repo", &["worktree", "lock", "../work"]),
+            "locked by now",
+        ),
+        (
+            |lab| {
+                lab.write("work/mine.txt", "mine\n");
+                lab.commit("work", "mine");
+            },
+            "its commit is another one",
+        ),
+        (
+            |lab| _ = lab.git_in("work", &["checkout", "--quiet", "--detach", "HEAD~1"]),
+            "its commit is another one",
+        ),
+        (
+            |lab| {
+                let arguments = ["worktree", "add", "--force", "../again", "work"];
+                lab.git_in("repo", &arguments);
+            },
+            "its branch is checked out elsewhere by now",
+        ),
+        (
+            |lab| lab.write("work/node_modules/a/a.js", "x\n"),
+            "node_modules is new",
+        ),
+    ];
+    for (change, reason) in changes {
+        let lab = Lab::new();
+        lab.squashed_worktree("work");
+        let question = Question::new(&lab);
+        change(&lab);
+        let before = snapshot(&lab.path("work"));
+        let refs = lab.git_in("repo", &["for-each-ref"]);
+        let (code, text) = question.answer("y\n");
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(reason), "{reason}: {text}");
+        assert_eq!(snapshot(&lab.path("work")), before);
+        assert_eq!(lab.git_in("repo", &["for-each-ref"]), refs);
+    }
+}
+
+#[test]
+fn a_branch_that_moves_while_the_question_is_open() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.git_in("repo", &["worktree", "remove", "work"]);
+    let question = Question::new(&lab);
+    lab.git_in("repo", &["branch", "--force", "work", "main~1"]);
+    let commit = lab.git_in("repo", &["rev-parse", "work"]);
+    let (code, text) = question.answer("y\n");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("its commit is another one"), "{text}");
+    assert_eq!(lab.git_in("repo", &["rev-parse", "work"]), commit);
 }
