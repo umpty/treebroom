@@ -141,6 +141,11 @@ fn something_else_in_its_place() {
     fs::remove_dir_all(lab.path("work")).unwrap();
     lab.write("work", "a file\n");
     lab.verdict("work").stays_because("something else");
+    fs::remove_file(lab.path("work")).unwrap();
+    lab.git(&lab.root, &["clone", "--quiet", "server.git", "work"]);
+    lab.verdict("work").stays_because("something else");
+    lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    assert!(lab.path("work/app.txt").exists());
 }
 
 #[test]

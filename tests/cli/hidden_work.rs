@@ -41,6 +41,16 @@ fn a_changed_file_that_looks_the_same_to_a_glance() {
     };
     set_time();
     lab.git_in("work", &["update-index", "--refresh"]);
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let start = seconds();
+    while seconds() < start + 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     lab.write("work/conf.txt", "fonc\n");
     set_time();
     for setting in [["core.trustctime", "false"], ["core.checkStat", "minimal"]] {
@@ -262,6 +272,21 @@ fn a_branch_that_a_rebase_elsewhere_returns_to() {
     lab.git_in("repo", &["update-ref", "refs/heads/work", "main"]);
     lab.verdict("work")
         .stays_because("a rebase or bisect elsewhere goes back to the branch");
+}
+
+#[test]
+fn a_branch_in_two_worktrees() {
+    let lab = merged();
+    lab.git_in(
+        "repo",
+        &["worktree", "add", "--quiet", "--force", "../second", "work"],
+    );
+    for name in ["work", "second"] {
+        lab.verdict(name)
+            .stays_because("its branch is checked out elsewhere too");
+    }
+    lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    assert!(lab.has_branch("work"));
 }
 
 #[test]

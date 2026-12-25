@@ -112,6 +112,7 @@ pub(crate) struct Kept {
     pub(crate) common: PathBuf,
     pub(crate) run: String,
     number: u64,
+    has_taken_branch: bool,
     pub(crate) record: Record,
 }
 
@@ -233,6 +234,7 @@ impl Kept {
             common: plan.common.to_owned(),
             run: plan.run.to_owned(),
             number,
+            has_taken_branch: false,
             record: Record {
                 version: VERSION,
                 time: plan.time,
@@ -354,7 +356,7 @@ impl Kept {
     }
 
     /// Deletes the branch, if it still points to the same commit.
-    pub(crate) fn take_branch(&self) -> Result<()> {
+    pub(crate) fn take_branch(&mut self) -> Result<()> {
         let Some(branch) = &self.record.branch else {
             return Ok(());
         };
@@ -365,6 +367,7 @@ impl Kept {
             .args(["--no-deref", "-d"])
             .args([&reference, OsStr::new(&branch.commit)])
             .run()?;
+        self.has_taken_branch = true;
         if !branch.settings.is_empty() {
             // Settings that stay behind do no harm.
             _ = Git::new(place, "config")
@@ -388,6 +391,15 @@ impl Kept {
             delete(&files.join(build))?;
         }
         Ok(())
+    }
+
+    /// Undoes a removal that did not come to its end. A branch that was not
+    /// taken yet belongs to whoever changed it.
+    pub(crate) fn put_back(&mut self) -> Result<()> {
+        if !self.has_taken_branch {
+            self.record.branch = None;
+        }
+        self.restore()
     }
 
     /// Brings back whatever of it is not where it was. Works from every state
@@ -509,12 +521,8 @@ impl Kept {
             )));
         }
         let reference = git::joined("refs/heads/", &name);
-        let output = Git::new(place, "rev-parse")
-            .args(["--verify", "--quiet", "--end-of-options"])
-            .args([&reference])
-            .output()?;
-        if output.status.success() {
-            if git::path(&output.stdout).as_os_str() == branch.commit.as_str() {
+        if let Some(commit) = git::branch_commit(&self.common, &name)? {
+            if commit.as_str() == branch.commit {
                 return Ok(());
             }
             return Err(Error::Refused(format!(
@@ -622,6 +630,7 @@ pub(crate) fn kept(common: &Path) -> Result<Vec<Kept>> {
             common: common.to_owned(),
             run: run.to_owned(),
             number,
+            has_taken_branch: false,
             record,
         });
     }

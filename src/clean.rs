@@ -86,11 +86,11 @@ impl Run<'_> {
         match taken {
             Ok(None) => {}
             Ok(Some(reason)) => {
-                kept.restore()?;
+                kept.put_back()?;
                 return Ok(Outcome::Left(reason));
             }
             Err(error) => {
-                return Err(match kept.restore() {
+                return Err(match kept.put_back() {
                     Ok(()) => error,
                     Err(worse) => Error::Refused(format!(
                         "{error}. It could not be put back: {worse}. It is kept in run {}",
@@ -124,6 +124,12 @@ impl Run<'_> {
                     "its branch is checked out elsewhere by now".to_owned(),
                 ));
             }
+        }
+        if let (Some(name), Some(commit)) = (&item.branch, &item.commit)
+            && git::branch_commit(&repository.common, name)?.as_ref() != Some(commit)
+        {
+            let reason = "changed meanwhile: its commit is another one";
+            return Ok(Some(reason.to_owned()));
         }
         let Some(worktree) = worktree else {
             return Ok(None);

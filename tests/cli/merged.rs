@@ -186,6 +186,35 @@ fn a_change_that_undoes_main_is_not_merged() {
 }
 
 #[test]
+fn going_back_to_an_older_state_is_not_merged() {
+    let lab = Lab::new();
+    // Work that began earlier makes the program read the older history.
+    lab.worktree("older");
+    for text in ["middle\n", "newer\n"] {
+        lab.write("repo/conf.txt", text);
+        lab.commit("repo", text.trim());
+    }
+    lab.fresh_worktree("work");
+    lab.write("work/conf.txt", "middle\n");
+    lab.commit("work", "back to the middle");
+    lab.write("repo/other.txt", "other\n");
+    lab.commit("repo", "other");
+    lab.verdict("work").stays_because("not merged");
+}
+
+#[test]
+fn another_change_to_the_same_file_is_not_merged() {
+    let lab = Lab::new();
+    lab.fresh_worktree("work");
+    let text = lab.read("work/app.txt");
+    lab.write("work/app.txt", text.replace("\n30\n", "\nthirty\n"));
+    lab.commit("work", "thirty");
+    lab.write("repo/app.txt", text.replace("\n3\n", "\nthree\n"));
+    lab.commit("repo", "three");
+    assert_eq!(lab.verdict("work").status(), "unsure");
+}
+
+#[test]
 fn commits_that_undo_each_other_are_not_certain() {
     let lab = Lab::new();
     lab.worktree("work");

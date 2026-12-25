@@ -284,6 +284,15 @@ pub(crate) fn listed<'a>(names: impl IntoIterator<Item = &'a Oid>) -> String {
     })
 }
 
+/// The commit of a branch, or nothing when there is no such branch.
+pub(crate) fn branch_commit(common: &Path, name: &OsStr) -> Result<Option<Oid>> {
+    let output = Git::new(Place::Repository(common), "rev-parse")
+        .args(["--verify", "--quiet", "--end-of-options"])
+        .args([joined("refs/heads/", name)])
+        .output()?;
+    Ok(Oid::from_answer("rev-parse", &output.stdout).ok())
+}
+
 /// An argument made of a text and the bytes of a name.
 pub(crate) fn joined(start: &str, end: &OsStr) -> OsString {
     let mut argument = OsString::from(start);
