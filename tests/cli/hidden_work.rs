@@ -399,7 +399,7 @@ fn a_stash_in_a_submodule() {
 
 /// Stands in for git-lfs: git stores a pointer, and the content lies in the
 /// repository only when `store` does so.
-fn with_large_file(store: &str) -> Lab {
+fn with_large_file(attributes: &str, store: &str) -> Lab {
     let lab = Lab::new();
     let script = lab.path("clean.sh");
     let content = format!(
@@ -416,7 +416,8 @@ fn with_large_file(store: &str) -> Lab {
         "repo",
         &["config", "filter.lfs.clean", &script.to_string_lossy()],
     );
-    lab.write("repo/.gitattributes", "*.bin filter=lfs -text\n");
+    lab.write(&format!("repo/{attributes}"), "*.bin filter=lfs -text\n");
+    lab.write("repo/other.txt", "other\n");
     lab.commit("repo", "attributes");
     lab.fresh_worktree("work");
     lab.write("work/big.bin", "large content\n");
@@ -428,7 +429,7 @@ fn with_large_file(store: &str) -> Lab {
 
 #[test]
 fn a_large_file_whose_content_is_nowhere_else() {
-    let lab = with_large_file("");
+    let lab = with_large_file(".gitattributes", "");
     assert!(
         lab.git_in("work", &["show", "HEAD:big.bin"])
             .contains("oid sha256:")
@@ -438,21 +439,13 @@ fn a_large_file_whose_content_is_nowhere_else() {
 
 #[test]
 fn a_large_file_by_attributes_that_are_not_in_git() {
-    let lab = with_large_file("");
-    lab.git_in("repo", &["rm", "--quiet", ".gitattributes"]);
-    lab.commit("repo", "no attributes");
-    lab.write("repo/.git/info/attributes", "*.bin filter=lfs -text\n");
-    lab.fresh_worktree("other");
-    lab.write("other/more.bin", "large content\n");
-    lab.commit("other", "more");
-    lab.squash_locally("other");
-    lab.verdict("other")
-        .stays_because("1 file of LFS only here: more.bin");
+    let lab = with_large_file(".git/info/attributes", "");
+    stays(&lab, "1 file of LFS only here: big.bin");
 }
 
 #[test]
 fn a_large_file_that_the_repository_holds() {
-    let lab = with_large_file("mkdir -p \"$d\"\ncp \"$f\" \"$d/$h\"");
+    let lab = with_large_file(".gitattributes", "mkdir -p \"$d\"\ncp \"$f\" \"$d/$h\"");
     lab.verdict("work").is_done();
     assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
     assert!(!lab.path("work").exists());
