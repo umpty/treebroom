@@ -87,7 +87,7 @@ Directories that a build makes again, such as `node_modules` and `target`, are d
 
 ### Speed
 
-`list` on 200 worktrees of 1000 files in 10 repositories took between 1.2 and 1.8 seconds, the median of ten runs on several Linux workers of GitHub. On an Apple M4 Max that was busy with other work it took between 3 and 6 seconds, because macOS starts programs more slowly. Large build directories take longer, because every file in them is measured. `--no-size` skips that.
+`list` on 200 worktrees of 1000 files in 10 repositories took 0.8 seconds, the median of ten runs on a Linux worker of GitHub with four processors. On an Apple M4 Max that was busy with other work it took between 3 and 6 seconds, because macOS starts programs more slowly. Large build directories take longer, because every file in them is measured. `--no-size` skips that.
 
 ## Configuration
 
