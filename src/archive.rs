@@ -459,7 +459,8 @@ impl Kept {
         };
         if self.record.state == Stage::Kept && is_away {
             for build in &worktree.builds {
-                delete(&files.join(build.path()))?;
+                // What a killed run left of it does no harm if it stays.
+                _ = delete(&files.join(build.path()));
             }
         }
         let home = worktree.path.path();

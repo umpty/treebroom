@@ -252,7 +252,10 @@ impl Repository {
     /// Without a repository named, git refuses one that belongs to somebody
     /// else, whose settings could run any program.
     pub(crate) fn check_owner(common: &Path) -> Result<()> {
-        git::run(Place::Directory(common), "rev-parse", ["--git-common-dir"]).map(drop)
+        // The exceptions of the user name the files, not what git keeps.
+        let files = common.parent().filter(|_| common.ends_with(".git"));
+        let place = Place::Directory(files.unwrap_or(common));
+        git::run(place, "rev-parse", ["--git-common-dir"]).map(drop)
     }
 
     pub(crate) fn place(&self) -> Place<'_> {

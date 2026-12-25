@@ -344,6 +344,39 @@ fn a_run_that_was_killed_at_any_step() {
 }
 
 #[test]
+fn a_record_of_another_version_is_left_alone() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let folder = lab.path("repo/.git/treebroom");
+    let entries = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let record = entries
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|end| end == "json"));
+    let record = record.unwrap();
+    let content = fs::read_to_string(&record).unwrap();
+    for wrong in [
+        content.replace("\"version\":1", "\"version\":2"),
+        "nonsense".to_owned(),
+    ] {
+        fs::write(&record, &wrong).unwrap();
+        let before = snapshot(&folder);
+        for arguments in [
+            &["undo"][..],
+            &["empty", "--yes"],
+            &["clean", "--yes", "--undo-days", "0"],
+        ] {
+            let answer = lab.run(arguments);
+            assert_eq!(answer.code, Some(1), "{answer:?}");
+            assert!(answer.err.contains(".1.json"), "{answer:?}");
+        }
+        assert_eq!(snapshot(&folder), before);
+    }
+}
+
+#[test]
 fn what_a_killed_run_left_before_its_record_goes() {
     let lab = Lab::new();
     lab.squashed_worktree("work");

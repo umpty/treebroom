@@ -85,7 +85,7 @@ and after each removal everything is examined once more, and what changed is put
 back.
 
 What was removed is kept in its repository until it was there for --undo-days.
-treebroom undo brings it back with untracked files and logs. Only directories
+treebroom undo brings it back with its ignored files and logs. Only directories
 that a build makes again are deleted at once: they are named in the plan.
 
 With --json every line is one item as in list, with these fields as well:
@@ -859,7 +859,11 @@ fn run_empty(empty: &Empty, signal: &Signal) -> Result<ExitCode, Failure> {
     }
     if empty.consent.dry_run || all.is_empty() {
         if !output.quiet {
-            complain(&format!("would delete {amount} for good"));
+            complain(&if all.is_empty() {
+                "nothing is there to delete".to_owned()
+            } else {
+                format!("would delete {amount} for good")
+            });
         }
         return Ok(went.into());
     }

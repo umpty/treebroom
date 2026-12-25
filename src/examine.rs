@@ -50,9 +50,14 @@ pub(crate) enum Reason {
     Hidden(Paths),
     InProgress(&'static str),
     OwnRepository(Paths),
-    Submodule { path: PathBuf, why: String },
+    Submodule {
+        path: PathBuf,
+        why: String,
+    },
     LargeFiles(Paths),
     Mounted(Paths),
+    /// Directories of another user, which could not be deleted.
+    Foreign(Paths),
     Unreadable(String),
 }
 
@@ -68,6 +73,24 @@ impl std::fmt::Display for Paths {
         match self.0.len().saturating_sub(SHOWN) {
             0 => Ok(()),
             more => write!(formatter, " and {more} more"),
+        }
+    }
+}
+
+impl Reason {
+    /// Whether nothing was found that would be a reason.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Changed(paths)
+            | Self::Staged(paths)
+            | Self::Untracked(paths)
+            | Self::Ignored(paths)
+            | Self::Hidden(paths)
+            | Self::OwnRepository(paths)
+            | Self::LargeFiles(paths)
+            | Self::Mounted(paths)
+            | Self::Foreign(paths) => paths.0.is_empty(),
+            Self::InProgress(_) | Self::Submodule { .. } | Self::Unreadable(_) => false,
         }
     }
 }
@@ -102,6 +125,9 @@ impl std::fmt::Display for Reason {
                 write!(formatter, "{} of LFS only here: {paths}", files(paths))
             }
             Self::Mounted(paths) => write!(formatter, "something is mounted at {paths}"),
+            Self::Foreign(paths) => {
+                write!(formatter, "directories of another user in it: {paths}")
+            }
             Self::Unreadable(message) => write!(formatter, "cannot be examined: {message}"),
         }
     }
@@ -179,8 +205,10 @@ struct Status {
 
 impl Examination<'_> {
     fn found(&mut self, reason: impl FnOnce(Paths) -> Reason, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            self.findings.reasons.push(reason(Paths(paths)));
+        let reason = reason(Paths(paths));
+        // A walk can come across a mount that the system named before.
+        if !(reason.is_empty() || self.findings.reasons.contains(&reason)) {
+            self.findings.reasons.push(reason);
         }
     }
 
@@ -193,7 +221,7 @@ impl Examination<'_> {
             .extend(in_progress(&halves.admin).map(Reason::InProgress));
         self.history(halves)?;
         let mounts = measure::mounts_below(&halves.files);
-        self.found(Reason::Mounted, mounts);
+        self.found(Reason::Mounted, sorted(relative(mounts, &halves.files)));
         let place = Place::Worktree {
             admin: &halves.admin,
             common,
@@ -311,6 +339,7 @@ impl Examination<'_> {
             let walk = walk(tree.files, self.around.sizes, &ignored)?;
             self.space.merge(&walk.space);
             self.found(Reason::Mounted, relative(walk.mounts, tree.files));
+            self.found(Reason::Foreign, relative(walk.foreign, tree.files));
             let own = walk.repositories.into_iter().filter(|path| {
                 !submodules
                     .iter()
@@ -336,6 +365,7 @@ impl Examination<'_> {
         let mut repositories = Vec::new();
         let mut waiting: Vec<PathBuf> = ignored.iter().cloned().collect();
         let mut space = Space::default();
+        let mut foreign = Vec::new();
         while let Some(path) = waiting.pop() {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
@@ -360,6 +390,7 @@ impl Examination<'_> {
                 space.merge(&walk.space);
                 repositories.extend(walk.repositories);
                 self.found(Reason::Mounted, relative(walk.mounts, tree.files));
+                foreign.extend(walk.foreign);
                 self.findings.builds.push(Build {
                     path: tree
                         .inside
@@ -379,6 +410,10 @@ impl Examination<'_> {
                 continue;
             }
             space.add(&metadata);
+            if measure::is_foreign(&metadata) {
+                foreign.push(path);
+                continue;
+            }
             for entry in fs::read_dir(&path).map_err(Error::file(&path))? {
                 waiting.push(entry.map_err(Error::file(&path))?.path());
             }
@@ -389,6 +424,8 @@ impl Examination<'_> {
         }
         let relative_here = relative(only_here, tree.files);
         self.found(Reason::Ignored, tree.within(&sorted(relative_here)));
+        let foreign = sorted(relative(foreign, tree.files));
+        self.found(Reason::Foreign, tree.within(&foreign));
         let repositories = relative(repositories, tree.files);
         self.found(Reason::OwnRepository, tree.within(&sorted(repositories)));
         self.findings
