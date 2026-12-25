@@ -28,6 +28,8 @@ const FILES: &str = "files";
 const ADMIN: &str = "admin";
 const BRANCH_LOG: &str = "log";
 const LOG_COPY: &str = "copy";
+/// The start of the name of a record that is being written.
+const HALF_WRITTEN: &str = ".record-";
 /// What the log of a branch says that was brought back.
 const BROUGHT_BACK: &str = "branch: brought back by treebroom";
 const VERSION: u32 = 1;
@@ -131,7 +133,10 @@ impl Lock {
         let path = folder.join("lock");
         let file = fs::File::create(&path).map_err(Error::file(&path))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self(file)),
+            Ok(()) => {
+                sweep(&folder)?;
+                Ok(Self(file))
+            }
             Err(fs::TryLockError::WouldBlock) => Err(Error::Refused(format!(
                 "another treebroom is at work in {}",
                 quote(common)
@@ -139,6 +144,23 @@ impl Lock {
             Err(fs::TryLockError::Error(error)) => Err(Error::file(path)(error)),
         }
     }
+}
+
+/// Removes the small files of a program that was killed before it wrote its
+/// record. A worktree is never among them, because its record comes first.
+fn sweep(folder: &Path) -> Result<()> {
+    for entry in fs::read_dir(folder).map_err(Error::file(folder))? {
+        let entry = entry.map_err(Error::file(folder))?;
+        let (path, name) = (entry.path(), entry.file_name());
+        let has_record = path.with_extension(RECORD).exists();
+        let end = path.extension().unwrap_or_default();
+        let is_small = [BRANCH_LOG, LOG_COPY].iter().any(|kind| end == *kind);
+        let is_half_written = name.as_bytes().starts_with(HALF_WRITTEN.as_bytes());
+        if (is_small && !has_record) || is_half_written {
+            fs::remove_file(&path).map_err(Error::file(&path))?;
+        }
+    }
+    Ok(())
 }
 
 fn private_folder(path: &Path) -> Result<()> {
@@ -266,7 +288,9 @@ impl Kept {
         let path = self.part(RECORD);
         let folder = self.common.join(FOLDER);
         let write = || -> io::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            let mut file = tempfile::Builder::new()
+                .prefix(HALF_WRITTEN)
+                .tempfile_in(&folder)?;
             serde_json::to_writer(&mut file, &self.record)?;
             file.flush()?;
             file.as_file().sync_all()?;

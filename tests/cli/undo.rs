@@ -344,6 +344,29 @@ fn a_run_that_was_killed_at_any_step() {
 }
 
 #[test]
+fn what_a_killed_run_left_before_its_record_goes() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let strays = [
+        "20250101-000000.1.log",
+        "20250101-000000.1.copy",
+        ".record-x",
+    ];
+    for name in strays {
+        lab.write(&format!("repo/.git/treebroom/{name}"), "x");
+    }
+    lab.write("repo/.git/treebroom/20250101-000000.1.files/mine.txt", "x");
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    let mut left: Vec<_> = fs::read_dir(lab.path("repo/.git/treebroom"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["20250101-000000.1.files", "lock"]);
+}
+
+#[test]
 fn an_undo_that_was_killed_goes_on() {
     let lab = furnished();
     let log = lab.read("repo/.git/logs/refs/heads/work");
