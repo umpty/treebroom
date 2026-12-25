@@ -193,9 +193,7 @@ fn program() -> &'static Path {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let output = Command::new("git").arg("--exec-path").output();
-        let folder = output
-            .map(|output| path(&output.stdout))
-            .unwrap_or_default();
+        let folder = output.map_or_default(|output| path(&output.stdout));
         let real = folder.join("git");
         if folder.is_absolute() && real.is_file() {
             real
