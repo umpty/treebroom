@@ -33,6 +33,7 @@ fn main() {
     }
     let total = REPOSITORIES * WORKTREES;
     println!("{total} worktrees of {FILES} files in {REPOSITORIES} repositories");
+    settle(&settings, folder.path());
     run(&settings, folder.path(), &["list"]);
     for arguments in [&["list"][..], &["list", "--no-size"]] {
         let mut times = measure(LISTS, || run(&settings, folder.path(), arguments));
@@ -93,6 +94,21 @@ fn memory(settings: &Path, directory: &Path) {
         .collect();
     let bytes = digits.parse::<u64>().unwrap_or_default() * unit;
     println!("resident memory  {} MiB", bytes / 1024 / 1024);
+}
+
+/// Lets git look at every worktree once, a little later. Until then it cannot
+/// trust the times of files that are as new as its index, and reads them all.
+fn settle(settings: &Path, directory: &Path) {
+    std::thread::sleep(Duration::from_secs(2));
+    for entry in fs::read_dir(directory).expect("it can be read") {
+        let path = entry.expect("it can be read").path();
+        if path.is_dir() {
+            let mut git = Command::new("git");
+            git.arg("status").current_dir(path).stdout(Stdio::null());
+            let status = git.env("GIT_CONFIG_GLOBAL", settings).status();
+            assert!(status.expect("git runs").success());
+        }
+    }
 }
 
 /// A repository whose worktrees are merged by squash, half of them, or open.

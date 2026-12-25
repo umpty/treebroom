@@ -81,13 +81,13 @@ Directories that a build makes again, such as `node_modules` and `target`, are d
 
 ### What to know
 
-- A program that uses a worktree is seen when it belongs to you and runs on the same system. One in a container is not.
+- A program that uses a worktree is seen when it belongs to you and runs on the same system. One of another user or in a container may not be.
 - After a squash the versions between the first and the last commit exist only in the undo copy.
 - `git log --all` shows the commits that are kept for undo.
 
 ### Speed
 
-`list` on 200 worktrees of 1000 files in 10 repositories took between 1.2 and 1.8 seconds, the median of ten runs on several Linux workers of GitHub, and 6 MiB of memory. Large build directories take longer, because every file in them is measured. `--no-size` skips that.
+`list` on 200 worktrees of 1000 files in 10 repositories took 0.8 seconds, the median of ten runs on a Linux worker of GitHub with four processors. On an Apple M4 Max that was busy with other work it took between 3 and 6 seconds, because macOS starts programs more slowly. Large build directories take longer, because every file in them is measured. `--no-size` skips that.
 
 ## Configuration
 
