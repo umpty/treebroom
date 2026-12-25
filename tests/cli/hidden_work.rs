@@ -437,6 +437,20 @@ fn a_large_file_whose_content_is_nowhere_else() {
 }
 
 #[test]
+fn a_large_file_by_attributes_that_are_not_in_git() {
+    let lab = with_large_file("");
+    lab.git_in("repo", &["rm", "--quiet", ".gitattributes"]);
+    lab.commit("repo", "no attributes");
+    lab.write("repo/.git/info/attributes", "*.bin filter=lfs -text\n");
+    lab.fresh_worktree("other");
+    lab.write("other/more.bin", "large content\n");
+    lab.commit("other", "more");
+    lab.squash_locally("other");
+    lab.verdict("other")
+        .stays_because("1 file of LFS only here: more.bin");
+}
+
+#[test]
 fn a_large_file_that_the_repository_holds() {
     let lab = with_large_file("mkdir -p \"$d\"\ncp \"$f\" \"$d/$h\"");
     lab.verdict("work").is_done();

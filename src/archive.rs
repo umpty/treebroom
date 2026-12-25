@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::discover::KEPT_BESIDE;
 use crate::error::{Error, Result};
 use crate::git::{self, Git, Oid, Place};
+use crate::reflog;
 use crate::repository::checked_out;
 use crate::text::quote;
 
@@ -26,6 +27,9 @@ const FILES: &str = "files";
 /// going up two directories.
 const ADMIN: &str = "admin";
 const BRANCH_LOG: &str = "log";
+const LOG_COPY: &str = "copy";
+/// What the log of a branch says that was brought back.
+const BROUGHT_BACK: &str = "branch: brought back by treebroom";
 const VERSION: u32 = 1;
 
 /// Bytes that are text most of the time.
@@ -521,24 +525,25 @@ impl Kept {
             )));
         }
         let reference = git::joined("refs/heads/", &name);
-        if let Some(commit) = git::branch_commit(&self.common, &name)? {
-            if commit.as_str() == branch.commit {
-                return Ok(());
-            }
+        let found = git::branch_commit(&self.common, &name)?;
+        if found
+            .as_ref()
+            .is_some_and(|commit| commit.as_str() != branch.commit)
+        {
             return Err(Error::Refused(format!(
                 "a newer branch is named {} too, rename it first",
                 quote(&name)
             )));
         }
-        let nothing = "0".repeat(branch.commit.len());
-        Git::new(place, "update-ref")
-            .args(["--create-reflog", "-m", "branch: brought back by treebroom"])
-            .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
-            .run()?;
-        let log = self.common.join("logs").join(&reference);
-        if exists(&self.part(BRANCH_LOG)) && log.is_file() {
-            fs::copy(self.part(BRANCH_LOG), &log).map_err(Error::file(&log))?;
+        // What follows is repeated when an undo was killed on the way.
+        if found.is_none() {
+            let nothing = "0".repeat(branch.commit.len());
+            Git::new(place, "update-ref")
+                .args(["--create-reflog", "-m", BROUGHT_BACK])
+                .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
+                .run()?;
         }
+        self.restore_log(&self.common.join("logs").join(&reference))?;
         let there = settings(&self.common, &name)?;
         for (key, value) in branch
             .settings
@@ -557,6 +562,20 @@ impl Kept {
             )?;
         }
         Ok(())
+    }
+
+    /// Puts the old log of a branch in the place of the one that began when it
+    /// was brought back.
+    fn restore_log(&self, log: &Path) -> Result<()> {
+        let old = self.part(BRANCH_LOG);
+        let entries = reflog::read(log)?;
+        let is_new = |entry: &reflog::Entry| entry.message == BROUGHT_BACK.as_bytes();
+        if !(exists(&old) && entries.len() == 1 && entries.iter().all(is_new)) {
+            return Ok(());
+        }
+        let copy = self.part(LOG_COPY);
+        fs::copy(&old, &copy).map_err(Error::file(&copy))?;
+        fs::rename(&copy, log).map_err(Error::file(log))
     }
 
     /// Deletes for good what is still kept.
@@ -578,7 +597,7 @@ impl Kept {
             "update-ref",
             ["-d", &reference],
         )?;
-        for kind in [BRANCH_LOG, RECORD] {
+        for kind in [BRANCH_LOG, LOG_COPY, RECORD] {
             let path = self.part(kind);
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {

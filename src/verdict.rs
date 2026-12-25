@@ -144,6 +144,7 @@ pub(crate) fn look(
         disposable: &repository.disposable,
         large_files: &large_files,
         tables: repository.tables,
+        has_attributes: repository.has_attributes,
         sizes,
     };
     examine(halves, files, around)

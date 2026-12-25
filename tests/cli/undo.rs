@@ -344,6 +344,34 @@ fn a_run_that_was_killed_at_any_step() {
 }
 
 #[test]
+fn an_undo_that_was_killed_goes_on() {
+    let lab = furnished();
+    let log = lab.read("repo/.git/logs/refs/heads/work");
+    let commit = lab.git_in("work", &["rev-parse", "HEAD"]);
+    lab.run(&CLEAN);
+    // The first step of an undo, and nothing after it.
+    let message = "branch: brought back by treebroom";
+    let nothing = "0".repeat(40);
+    let arguments = [
+        "update-ref",
+        "--create-reflog",
+        "-m",
+        message,
+        "refs/heads/work",
+        &commit,
+        &nothing,
+    ];
+    lab.git_in("repo", &arguments);
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    assert_eq!(lab.read("repo/.git/logs/refs/heads/work"), log);
+    assert_eq!(
+        lab.git_in("repo", &["config", "branch.work.description"]),
+        "a = b\nsecond line"
+    );
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn emptying_is_for_good() {
     let lab = Lab::new();
     lab.squashed_worktree("work");

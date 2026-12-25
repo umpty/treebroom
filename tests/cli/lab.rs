@@ -197,12 +197,17 @@ impl Lab {
         );
     }
 
+    #[track_caller]
+    pub(crate) fn squash_locally(&self, name: &str) {
+        self.git_in("repo", &["merge", "--quiet", "--squash", name]);
+        self.git_in("repo", &["commit", "--quiet", "--message", "squashed"]);
+    }
+
     /// Squashes a branch into main the way a hosting service does, and deletes
     /// it there.
     #[track_caller]
     pub(crate) fn squash(&self, name: &str) {
-        self.git_in("repo", &["merge", "--quiet", "--squash", name]);
-        self.git_in("repo", &["commit", "--quiet", "--message", "squashed"]);
+        self.squash_locally(name);
         self.git_in("repo", &["push", "--quiet", "origin", "main"]);
         self.git_in("repo", &["push", "--quiet", "origin", "--delete", name]);
     }

@@ -35,6 +35,8 @@ pub(crate) struct Around<'a> {
     pub(crate) disposable: &'a [String],
     pub(crate) large_files: &'a Path,
     pub(crate) tables: bool,
+    /// Whether attributes are set outside the files of a worktree.
+    pub(crate) has_attributes: bool,
     pub(crate) sizes: Sizes,
 }
 
@@ -291,7 +293,11 @@ impl Examination<'_> {
         self.found(Reason::Changed, tree.within(&status.changed));
         self.found(Reason::Untracked, tree.within(&status.untracked));
         self.found(Reason::Hidden, tree.within(&hidden_changes(tree, &index)?));
-        let large = self.large_files(tree)?;
+        let large = if self.has_attributes(&index) {
+            self.large_files(tree)?
+        } else {
+            Vec::new()
+        };
         self.found(Reason::LargeFiles, tree.within(&large));
 
         let mut submodules = Vec::new();
@@ -422,6 +428,18 @@ impl Examination<'_> {
             Some(main) => is_same(path, metadata, &main.join(inside)),
             None => Ok(false),
         }
+    }
+
+    /// Whether anything can say which files are large. Most repositories have
+    /// nothing of the kind, and git need not be asked.
+    fn has_attributes(&self, index: &[Indexed]) -> bool {
+        let is_one = |entry: &Indexed| {
+            entry
+                .path
+                .file_name()
+                .is_some_and(|name| name == ".gitattributes")
+        };
+        self.around.has_attributes || index.iter().any(is_one)
     }
 
     /// Files whose content git only has a pointer to. The content is safe when

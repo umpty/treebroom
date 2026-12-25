@@ -60,6 +60,8 @@ pub(crate) struct Repository {
     pub(crate) disposable: Vec<String>,
     /// Whether references are kept in tables instead of files.
     pub(crate) tables: bool,
+    /// Whether files outside the worktrees set attributes.
+    pub(crate) has_attributes: bool,
     /// When the remote branches were last brought up to date.
     pub(crate) fetched: Option<u64>,
     keep: Vec<String>,
@@ -237,6 +239,7 @@ impl Repository {
             disposable: patterns(&choices.disposable, &config, "treebroom.disposable"),
             keep: patterns(&choices.keep, &config, "treebroom.keep"),
             tables,
+            has_attributes: has_attributes(common),
             fetched: modified(&common.join("FETCH_HEAD")),
             config,
             remote_branches: HashSet::new(),
@@ -435,6 +438,19 @@ impl Repository {
         }
         reflog::read(&self.common.join("logs").join(name))
     }
+}
+
+/// The places next to `.gitattributes` where git looks for attributes. A git
+/// that is too old to name them may use any.
+fn has_attributes(common: &Path) -> bool {
+    let is_missing = |variable: &str| {
+        let answer = git::run(Place::Repository(common), "var", [variable]);
+        answer.is_ok_and(|path| !git::path(&path).exists())
+    };
+    let has_none = ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]
+        .into_iter()
+        .all(is_missing);
+    !has_none || common.join("info/attributes").exists()
 }
 
 fn patterns(chosen: &[String], config: &Config, name: &str) -> Vec<String> {
