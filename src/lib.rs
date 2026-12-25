@@ -9,6 +9,7 @@ mod discover;
 mod error;
 mod examine;
 mod git;
+mod graph;
 mod measure;
 mod merged;
 mod parallel;

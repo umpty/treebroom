@@ -1,5 +1,6 @@
 //! The whole picture: every repository under some paths, judged.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,6 +49,8 @@ pub(crate) fn survey(
     signal: &Signal,
     progress: impl Fn(usize, usize) + Sync,
 ) -> Result<Survey> {
+    // It takes a while on macOS, so it begins first.
+    let processes = std::thread::spawn(Processes::look);
     let discovery = discover(request.paths, signal)?;
     let known = by_admin(&discovery.worktrees);
     let Discovery {
@@ -70,18 +73,7 @@ pub(crate) fn survey(
         }
     }
     signal.check()?;
-    let mut copies = Vec::new();
-    for repository in &repositories {
-        for (admin, seen) in known.get(&repository.common).into_iter().flatten() {
-            let home = repository
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.admin == *admin);
-            if let Some(home) = home.filter(|home| home.path != *seen && home.path.exists()) {
-                copies.push((seen.clone(), home.path.clone()));
-            }
-        }
-    }
+    let copies = copies(&repositories, &known);
     let worktrees: Vec<(&Repository, &Linked)> = repositories
         .iter()
         .flat_map(|repository| {
@@ -100,27 +92,32 @@ pub(crate) fn survey(
         progress(done.fetch_add(1, Ordering::Relaxed) + 1, worktrees.len());
         findings
     };
-    let (processes, findings) = std::thread::scope(|scope| {
-        let processes = scope.spawn(Processes::look);
-        let findings = parallel::map(&worktrees, look);
-        (processes.join().unwrap_or_default(), findings)
-    });
+    let findings = parallel::map(&worktrees, look);
     signal.check()?;
+    let processes = processes.join().unwrap_or_default();
     let rules = Rules {
         sizes: request.sizes,
         idle_days: request.idle_days,
         now: seconds(SystemTime::now()),
     };
     let mut findings = findings.into_iter();
-    let mut surveyed = Vec::new();
-    for repository in repositories {
+    let owned = |repository: Repository| {
+        let own: Vec<Findings> = findings.by_ref().take(repository.worktrees.len()).collect();
+        (repository, own)
+    };
+    let owned: Vec<(Repository, Vec<Findings>)> = repositories.into_iter().map(owned).collect();
+    let judged = parallel::map(&owned, |(repository, findings)| {
         signal.check()?;
-        let own = findings.by_ref().take(repository.worktrees.len()).collect();
+        judge(repository, rules, &processes, findings)
+    });
+    signal.check()?;
+    let mut surveyed = Vec::new();
+    for ((repository, _), items) in owned.into_iter().zip(judged) {
         let kept = kept(&repository.common).unwrap_or_else(|error| {
             problems.push(error);
             Vec::new()
         });
-        match judge(&repository, rules, &processes, own) {
+        match items {
             Ok(items) => surveyed.push(Surveyed {
                 repository,
                 items,
@@ -148,6 +145,26 @@ pub(crate) fn survey(
         problems,
         notes,
     })
+}
+
+/// Directories that a search saw and that git knows under another path.
+fn copies(
+    repositories: &[Repository],
+    known: &HashMap<PathBuf, Vec<(PathBuf, PathBuf)>>,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut copies = Vec::new();
+    for repository in repositories {
+        for (admin, seen) in known.get(&repository.common).into_iter().flatten() {
+            let home = repository
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.admin == *admin);
+            if let Some(home) = home.filter(|home| home.path != *seen && home.path.exists()) {
+                copies.push((seen.clone(), home.path.clone()));
+            }
+        }
+    }
+    copies
 }
 
 /// Shows on a terminal how far the work is, once it takes long enough.

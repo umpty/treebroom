@@ -60,6 +60,8 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 
 ## Budgets
 
+Measured on workers of GitHub, not on the reference machine.
+
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `cargo bench` |
@@ -74,7 +76,7 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Repositories | Git refuses one that belongs to another user. Hooks, file system monitors and merge drivers from the settings do not run, replaced commits and grafts are not believed. Filters such as LFS do run, as with every `git status`. Nothing is fetched, also not by a partial clone |
 | Environment | Variables of git that point to another repository, index or object store are removed |
 | Names of files and branches | Any bytes. Shown as a word of a shell, with escapes for everything that a terminal acts on or does not show. Exact in JSON |
-| Directories | Symbolic links are not followed. A mounted file system inside a worktree keeps it, also a mounted directory of the same file system on Linux |
+| Directories | Symbolic links are not followed. A mounted file system inside a worktree keeps it, also a mounted directory of the same file system on Linux. So do directories of another user, which could not be deleted |
 | Records of earlier runs | Read from the repository of the user, and trusted as far as that |
 
 ## When it changes files
