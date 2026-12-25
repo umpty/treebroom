@@ -1,15 +1,22 @@
+//! Finds git worktrees and branches that are done, and removes them without losing work.
 #![forbid(unsafe_code)]
 
-pub fn greet(name: &str) -> String {
-    format!("hello, {name}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greets() {
-        assert_eq!(greet("world"), "hello, world");
-    }
-}
+mod archive;
+mod build;
+mod clean;
+pub mod cli;
+mod discover;
+mod error;
+mod examine;
+mod git;
+mod measure;
+mod merged;
+mod parallel;
+mod processes;
+mod reflog;
+mod report;
+mod repository;
+mod signal;
+mod survey;
+mod text;
+mod verdict;
