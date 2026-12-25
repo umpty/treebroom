@@ -550,7 +550,8 @@ fn run_clean(clean: &Clean, signal: &Signal) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::FAILURE);
     }
     signal.check()?;
-    let processes = Processes::look();
+    let items = planned.iter().flat_map(|surveyed| &surveyed.items);
+    let processes = Processes::look(&items.filter_map(|item| item.path.as_deref()).collect());
     let name = run_name(seconds(SystemTime::now()));
     let run = Run {
         name: &name,

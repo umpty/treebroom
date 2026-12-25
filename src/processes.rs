@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,31 +24,33 @@ struct Process {
     id: u32,
     parent: u32,
     name: OsString,
-    /// Its directory and the files it has open.
-    open: Vec<PathBuf>,
+    /// The directories in question in which it works or has a file open.
+    open: HashSet<PathBuf>,
     /// The words it was started with.
     arguments: Vec<u8>,
 }
 
 impl Processes {
-    pub(crate) fn look() -> Self {
-        let looked = if cfg!(target_os = "linux") {
-            from_proc()
-        } else {
-            from_lsof()
+    /// Looks which programs use these directories. A virtual machine can have
+    /// hundreds of thousands of files open, so only the directories are kept.
+    pub(crate) fn look(directories: &HashSet<&Path>) -> Self {
+        let find = |path: &Path| -> Vec<PathBuf> {
+            let known = path.ancestors().filter(|above| directories.contains(above));
+            known.map(Path::to_owned).collect()
         };
-        let here = std::env::current_dir().ok();
-        match looked {
-            Ok(running) => Self {
-                here,
-                running: others(running),
-                unknown: None,
-            },
-            Err(message) => Self {
-                here,
-                running: Vec::new(),
-                unknown: Some(message),
-            },
+        let looked = if cfg!(target_os = "linux") {
+            from_proc(&find)
+        } else {
+            from_lsof(&find)
+        };
+        let (running, unknown) = match looked {
+            Ok(running) => (others(running), None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        Self {
+            running,
+            here: std::env::current_dir().ok(),
+            unknown,
         }
     }
 
@@ -62,24 +65,15 @@ impl Processes {
             return Some("this command".to_owned());
         }
         let user = self.running.iter().find(|process| {
-            process.open.iter().any(|path| path.starts_with(directory))
+            process.open.contains(directory)
                 || names(&process.arguments, directory.as_os_str().as_bytes())
         })?;
         Some(format!("{} ({})", quote(&user.name), user.id))
     }
 }
 
-/// Leaves out this program with the ones it started, and the services of macOS
-/// that read every new file for a moment.
+/// Leaves out this program with the ones it started, and the services of macOS.
 fn others(mut running: Vec<Process>) -> Vec<Process> {
-    const INDEXERS: [&str; 6] = [
-        "mds",
-        "mds_stores",
-        "mdworker",
-        "mdworker_shared",
-        "fseventsd",
-        "backupd",
-    ];
     let mut own = HashSet::from([std::process::id()]);
     loop {
         let known = own.len();
@@ -92,19 +86,39 @@ fn others(mut running: Vec<Process>) -> Vec<Process> {
             break;
         }
     }
-    let is_indexer =
-        |name: &OsStr| cfg!(target_os = "macos") && INDEXERS.iter().any(|known| name == *known);
-    running.retain(|process| !own.contains(&process.id) && !is_indexer(&process.name));
+    running.retain(|process| !own.contains(&process.id) && !is_service(&process.name));
     running
+}
+
+/// Whether a program of macOS has files open without anybody using them. The
+/// indexers read every new file for a moment. A virtual machine, such as that
+/// of Docker, keeps whatever a container once saw in a shared folder.
+fn is_service(name: &OsStr) -> bool {
+    const INDEXERS: [&str; 6] = [
+        "mds",
+        "mds_stores",
+        "mdworker",
+        "mdworker_shared",
+        "fseventsd",
+        "backupd",
+    ];
+    cfg!(target_os = "macos")
+        && (INDEXERS.iter().any(|known| name == *known)
+            || name.as_bytes().starts_with(b"com.apple.Virtualization"))
 }
 
 /// Whether the words of a command contain a path or something below it.
 fn names(arguments: &[u8], path: &[u8]) -> bool {
     let ends = |byte: Option<&u8>| byte.is_none_or(|byte| b"/\0 \t\n'\":,;".contains(byte));
-    arguments
-        .windows(path.len().max(1))
+    // Every path that is looked for begins with a slash, and few bytes are one.
+    let starts = arguments
+        .iter()
         .enumerate()
-        .any(|(start, window)| window == path && ends(arguments.get(start + path.len())))
+        .filter(|(_, byte)| **byte == b'/');
+    starts.map(|(start, _)| &arguments[start..]).any(|rest| {
+        rest.strip_prefix(path)
+            .is_some_and(|rest| ends(rest.first()))
+    })
 }
 
 /// This program and those that started it: their words name the paths to clean.
@@ -117,7 +131,7 @@ fn own(parents: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
     .collect()
 }
 
-fn from_proc() -> Result<Vec<Process>, String> {
+fn from_proc(find: &impl Fn(&Path) -> Vec<PathBuf>) -> Result<Vec<Process>, String> {
     use std::fs;
     let entries = fs::read_dir("/proc").map_err(|error| format!("/proc: {error}"))?;
     let parent = |id: u32| {
@@ -142,16 +156,18 @@ fn from_proc() -> Result<Vec<Process>, String> {
             name: git_line(fs::read(folder.join("comm")).unwrap_or_default()),
             ..Process::default()
         };
-        process.open.extend(fs::read_link(folder.join("cwd")));
+        let mut paths: Vec<PathBuf> = fs::read_link(folder.join("cwd")).into_iter().collect();
         for link in fs::read_dir(folder.join("fd"))
             .into_iter()
             .flatten()
             .flatten()
         {
-            process.open.extend(fs::read_link(link.path()));
+            paths.extend(fs::read_link(link.path()));
         }
-        let maps = fs::read(folder.join("maps")).unwrap_or_default();
-        process.open.extend(mapped(&maps));
+        paths.extend(mapped(&fs::read(folder.join("maps")).unwrap_or_default()));
+        process
+            .open
+            .extend(paths.iter().flat_map(|path| find(path)));
         if !own.contains(&id) {
             process.arguments = fs::read(folder.join("cmdline")).unwrap_or_default();
         }
@@ -192,13 +208,31 @@ fn ask(program: &str, arguments: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-fn from_lsof() -> Result<Vec<Process>, String> {
+fn from_lsof(find: &impl Fn(&Path) -> Vec<PathBuf>) -> Result<Vec<Process>, String> {
     let program = if cfg!(target_os = "macos") {
         "/usr/sbin/lsof"
     } else {
         "lsof"
     };
-    let open = ask(program, &["-n", "-P", "-l", "-w", "-F", "pRcn0"])?;
+    let mut lsof = Command::new(program)
+        .args(["-n", "-P", "-l", "-w", "-F", "pRcn0"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    // The answer is several megabytes long, so it is read as it comes.
+    let answer = lsof.stdout.take().map_or(Ok(Vec::new()), |answer| {
+        opened(BufReader::new(answer), find)
+    });
+    let ended = lsof.wait();
+    let mut running = answer
+        .and_then(|running| ended.map(|_| running))
+        .map_err(|error| format!("{program}: {error}"))?;
+    if running.is_empty() {
+        return Err(format!("{program} gave no answer"));
+    }
     let words = ask("ps", &["-axww", "-o", "pid=,ppid=,command="])?;
     let started: Vec<(u32, u32, &[u8])> = crate::git::lines(&words).filter_map(command).collect();
     let own = own(|id| {
@@ -207,7 +241,6 @@ fn from_lsof() -> Result<Vec<Process>, String> {
             .find(|(of, _, _)| *of == id)
             .map(|(_, parent, _)| *parent)
     });
-    let mut running = opened(&open);
     for (id, parent, arguments) in started {
         if own.contains(&id) {
             continue;
@@ -224,7 +257,7 @@ fn from_lsof() -> Result<Vec<Process>, String> {
                         .unwrap_or_default(),
                 )
                 .to_owned(),
-                open: Vec::new(),
+                open: HashSet::new(),
                 arguments: arguments.to_vec(),
             }),
         }
@@ -248,10 +281,11 @@ fn command(line: &[u8]) -> Option<(u32, u32, &[u8])> {
 }
 
 /// Reads the fields of lsof: a letter and a value, ended by a zero byte.
-fn opened(answer: &[u8]) -> Vec<Process> {
+fn opened(answer: impl BufRead, find: impl Fn(&Path) -> Vec<PathBuf>) -> io::Result<Vec<Process>> {
     let mut running: Vec<Process> = Vec::new();
-    for field in answer.split(|byte| *byte == 0) {
-        let field = field.strip_prefix(b"\n").unwrap_or(field);
+    for field in answer.split(0) {
+        let field = field?;
+        let field = field.strip_prefix(b"\n").unwrap_or(&field);
         let Some((letter, value)) = field.split_first() else {
             continue;
         };
@@ -264,20 +298,14 @@ fn opened(answer: &[u8]) -> Vec<Process> {
                 process.parent = String::from_utf8_lossy(value).parse().unwrap_or_default();
             }
             (b'c', Some(process)) => process.name = OsString::from_vec(unescape(value)),
-            // The system itself and its devices are most of the answer.
-            (b'n', Some(_))
-                if [&b"/System/"[..], b"/dev/"]
-                    .iter()
-                    .any(|start| value.starts_with(start)) => {}
             (b'n', Some(process)) if value.starts_with(b"/") => {
-                process
-                    .open
-                    .push(PathBuf::from(OsString::from_vec(unescape(value))));
+                let path = PathBuf::from(OsString::from_vec(unescape(value)));
+                process.open.extend(find(&path));
             }
             _ => {}
         }
     }
-    running
+    Ok(running)
 }
 
 /// Undoes the way in which lsof writes what is not plain text.
@@ -326,9 +354,17 @@ mod tests {
     fn reads_the_fields_of_lsof() {
         let answer =
             b"p12\0R7\0czsh\0\nfcwd\0n/a/na\\xc3\\xafve\0\nf3\0npipe\0\np13\0cx\0\nfcwd\0n/\0\n";
-        let running = opened(answer);
+        let running = opened(&answer[..], |path| {
+            if path.starts_with("/a/na\u{ef}ve") {
+                vec![PathBuf::from("/a"), path.to_owned()]
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap();
         assert_eq!((running.len(), running[0].parent), (2, 7));
-        assert_eq!(running[0].open, [Path::new("/a/na\u{ef}ve")]);
+        assert_eq!(running[0].open.len(), 2);
+        assert_eq!(running[1].open.len(), 0);
         let processes = Processes {
             running,
             ..Processes::default()
@@ -337,7 +373,33 @@ mod tests {
             processes.using(Path::new("/a")),
             Some("zsh (12)".to_owned())
         );
-        assert_eq!(processes.using(Path::new("/b")), None);
+        assert!(processes.using(Path::new("/a/na\u{ef}ve")).is_some());
+        for other in ["/b", "/a/n", "/a/na\u{ef}ve/x"] {
+            assert_eq!(processes.using(Path::new(other)), None);
+        }
+    }
+
+    #[test]
+    fn leaves_out_itself_and_what_it_started() {
+        let process = |id, parent, name: &str| Process {
+            id,
+            parent,
+            name: name.into(),
+            ..Process::default()
+        };
+        let own = std::process::id();
+        let left = others(vec![
+            process(1, 0, "launchd"),
+            process(own, 1, "treebroom"),
+            process(own + 2, own + 1, "git-lfs"),
+            process(own + 1, own, "git"),
+            process(own + 3, 1, "vim"),
+            process(own + 4, 1, "com.apple.Virtualization.Virtua"),
+        ]);
+        let names: Vec<_> = left.iter().map(|process| &*process.name).collect();
+        let expected = if cfg!(target_os = "macos") { 2 } else { 3 };
+        assert_eq!(names[..2], ["launchd", "vim"]);
+        assert_eq!(names.len(), expected);
     }
 
     #[test]
@@ -370,7 +432,7 @@ mod tests {
             .current_dir(&directory)
             .output()
             .unwrap();
-        let seen = Processes::look();
+        let seen = Processes::look(&HashSet::from([&*directory]));
         let id = String::from_utf8(output.stdout).unwrap();
         assert!(
             Command::new("kill")

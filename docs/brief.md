@@ -60,13 +60,13 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 
 ## Budgets
 
-Measured on workers of GitHub, not on the reference machine.
+Measured on Linux workers of GitHub, and on a busy Apple M4 Max for macOS. Most of the time goes into starting git, which takes several times as long on macOS.
 
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `cargo bench` |
-| `list` on 200 worktrees in 10 repositories, warm cache | under 2 s | `cargo bench` |
-| Resident memory of that `list` | under 100 MB | `cargo bench` |
+| `list` on 200 worktrees in 10 repositories, warm cache | under 2 s on Linux, under 6 s on macOS | `cargo bench` |
+| Resident memory of that `list` | under 100 MB, without the `lsof` of macOS, which takes more | `cargo bench`, on Linux |
 
 ## Entry points
 
@@ -86,7 +86,7 @@ Measured on workers of GitHub, not on the reference machine.
 - **It runs twice.** A lock per repository.
 - **Another file system.** A worktree that is not on the file system of its repository is kept next to its old place, in a directory that starts with `.treebroom-`.
 - **What is lost.** Directories that a build makes again. They need the right name next to the right project file, or the tag for cache directories, and a file directly in them that the build does not make is treated as work.
-- **What is not seen.** A program in a container or of another user that uses a worktree. A file made by hand deeper inside a build directory. The versions between the first commit of a branch and its squashed result, once the undo copy is gone.
+- **What is not seen.** A program in a container or of another user that uses a worktree. On macOS the virtual machine of Docker has files of every folder it ever shared open, so it is no evidence and is left out. A file made by hand deeper inside a build directory. The versions between the first commit of a branch and its squashed result, once the undo copy is gone.
 
 ## Choices
 

@@ -1,7 +1,7 @@
 //! The whole picture: every repository under some paths, judged.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -49,8 +49,6 @@ pub(crate) fn survey(
     signal: &Signal,
     progress: impl Fn(usize, usize) + Sync,
 ) -> Result<Survey> {
-    // It takes a while on macOS, so it begins first.
-    let processes = std::thread::spawn(Processes::look);
     let discovery = discover(request.paths, signal)?;
     let known = by_admin(&discovery.worktrees);
     let Discovery {
@@ -92,9 +90,16 @@ pub(crate) fn survey(
         progress(done.fetch_add(1, Ordering::Relaxed) + 1, worktrees.len());
         findings
     };
-    let findings = parallel::map(&worktrees, look);
+    let places: HashSet<&Path> = worktrees
+        .iter()
+        .map(|(_, worktree)| &*worktree.path)
+        .collect();
+    let (processes, findings) = std::thread::scope(|scope| {
+        let processes = scope.spawn(|| Processes::look(&places));
+        let findings = parallel::map(&worktrees, look);
+        (processes.join().unwrap_or_default(), findings)
+    });
     signal.check()?;
-    let processes = processes.join().unwrap_or_default();
     let rules = Rules {
         sizes: request.sizes,
         idle_days: request.idle_days,
@@ -126,6 +131,17 @@ pub(crate) fn survey(
             Err(error) => problems.push(error),
         }
     }
+    Ok(Survey {
+        repositories: surveyed,
+        orphans: orphans.into_iter().collect(),
+        copies,
+        problems,
+        notes: notes(&not_entered, processes.unknown),
+    })
+}
+
+/// What was not looked at, in words.
+fn notes(not_entered: &[PathBuf], unknown: Option<String>) -> Vec<String> {
     let mut notes: Vec<String> = not_entered
         .iter()
         .map(|path| {
@@ -135,16 +151,10 @@ pub(crate) fn survey(
             )
         })
         .collect();
-    if let Some(reason) = processes.unknown {
+    if let Some(reason) = unknown {
         notes.push(format!("nothing is known about running programs: {reason}"));
     }
-    Ok(Survey {
-        repositories: surveyed,
-        orphans: orphans.into_iter().collect(),
-        copies,
-        problems,
-        notes,
-    })
+    notes
 }
 
 /// Directories that a search saw and that git knows under another path.

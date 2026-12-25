@@ -470,12 +470,7 @@ impl Examination<'_> {
     /// Whether anything can say which files are large. Most repositories have
     /// nothing of the kind, and git need not be asked.
     fn has_attributes(&self, index: &[Indexed]) -> bool {
-        let is_one = |entry: &Indexed| {
-            entry
-                .path
-                .file_name()
-                .is_some_and(|name| name == ".gitattributes")
-        };
+        let is_one = |entry: &Indexed| entry.path.as_os_str().as_bytes().ends_with(ATTRIBUTES);
         self.around.has_attributes || index.iter().any(is_one)
     }
 
@@ -781,23 +776,38 @@ struct Indexed {
     is_skipped: bool,
 }
 
+/// Reads the entries of the index that need a closer look: submodules, files
+/// with a mark, and attributes.
 fn index(place: Place) -> Result<Vec<Indexed>> {
     let answer = git::run(place, "ls-files", ["-z", "-v", "-s"])?;
-    let entries = parts(&answer).map(|part| {
-        let tab = part.iter().position(|byte| *byte == b'\t')?;
-        let tag = *part.first()?;
-        let oid = part.get(2..tab)?.split(|byte| *byte == b' ').nth(1)?;
-        Some(Indexed {
-            path: PathBuf::from(OsString::from_vec(part.get(tab + 1..)?.to_vec())),
-            oid: Oid::parse(oid)?,
-            is_link: part.get(2..)?.starts_with(b"160000 "),
-            is_skipped: tag == b'S' || tag.is_ascii_lowercase(),
-        })
-    });
-    entries.collect::<Option<_>>().ok_or_else(|| Error::Answer {
+    let wrong = || Error::Answer {
         command: "ls-files".to_owned(),
-    })
+    };
+    let mut entries = Vec::new();
+    for part in parts(&answer) {
+        let tab = part.iter().position(|byte| *byte == b'\t');
+        let (head, path) = part.split_at(tab.ok_or_else(wrong)?);
+        let mut fields = head.split(|byte| *byte == b' ');
+        let (Some([tag]), Some(mode), Some(oid)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(wrong());
+        };
+        let path = &path[1..];
+        let is_link = mode == b"160000";
+        let is_skipped = *tag == b'S' || tag.is_ascii_lowercase();
+        if is_link || is_skipped || path.ends_with(ATTRIBUTES) {
+            entries.push(Indexed {
+                path: PathBuf::from(OsStr::from_bytes(path)),
+                oid: Oid::parse(oid).ok_or_else(wrong)?,
+                is_link,
+                is_skipped,
+            });
+        }
+    }
+    Ok(entries)
 }
+
+const ATTRIBUTES: &[u8] = b".gitattributes";
 
 /// The files that git was told to skip or to take for unchanged, and that did
 /// change. They are compared in a copy of the index without those marks.
