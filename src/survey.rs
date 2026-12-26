@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::archive::{Kept, kept};
+use crate::archive::{self, Archive, Kept};
 use crate::discover::{Discovery, discover};
 use crate::error::{Error, Result};
 use crate::examine::Findings;
@@ -106,22 +106,25 @@ pub(crate) fn survey(
         now: seconds(SystemTime::now()),
     };
     let mut findings = findings.into_iter();
-    let owned = |repository: Repository| {
+    let owned = |mut repository: Repository| {
+        let archive = archive::read(&repository.common).unwrap_or_else(|error| Archive {
+            kept: Vec::new(),
+            unreadable: vec![error],
+        });
+        repository.has_unreadable_records = !archive.unreadable.is_empty();
+        problems.extend(archive.unreadable);
         let own: Vec<Findings> = findings.by_ref().take(repository.worktrees.len()).collect();
-        (repository, own)
+        (repository, own, archive.kept)
     };
-    let owned: Vec<(Repository, Vec<Findings>)> = repositories.into_iter().map(owned).collect();
-    let judged = parallel::map(&owned, |(repository, findings)| {
+    let owned: Vec<(Repository, Vec<Findings>, Vec<Kept>)> =
+        repositories.into_iter().map(owned).collect();
+    let judged = parallel::map(&owned, |(repository, findings, _)| {
         signal.check()?;
         judge(repository, rules, &processes, findings)
     });
     signal.check()?;
     let mut surveyed = Vec::new();
-    for ((repository, _), items) in owned.into_iter().zip(judged) {
-        let kept = kept(&repository.common).unwrap_or_else(|error| {
-            problems.push(error);
-            Vec::new()
-        });
+    for ((repository, _, kept), items) in owned.into_iter().zip(judged) {
         match items {
             Ok(items) => surveyed.push(Surveyed {
                 repository,

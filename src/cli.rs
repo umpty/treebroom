@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
-use crate::archive::{Kept, Lock, Stage, kept, run_name};
+use crate::archive::{self, Kept, Lock, Stage, run_name};
 use crate::clean::{Outcome, Run, is_older, title};
 use crate::discover::discover;
 use crate::error::Error;
@@ -734,9 +734,15 @@ fn all_kept(paths: &[PathBuf], signal: &Signal) -> Result<(Vec<Kept>, Went), Fai
         went = Went::Badly;
     }
     for common in &discovery.repositories {
-        let kept = Repository::check_owner(common).and_then(|()| kept(common));
-        match kept {
-            Ok(kept) => all.extend(kept),
+        let archive = Repository::check_owner(common).and_then(|()| archive::read(common));
+        match archive {
+            Ok(archive) => {
+                all.extend(archive.kept);
+                for error in archive.unreadable {
+                    complain(&error);
+                    went = Went::Badly;
+                }
+            }
             Err(error) => {
                 complain(&error);
                 went = Went::Badly;
@@ -813,7 +819,11 @@ fn run_undo(undo: &Undo, signal: &Signal) -> Result<ExitCode, Failure> {
                 if !(builds.is_empty() || output.quiet) {
                     let names: Vec<String> =
                         builds.iter().map(|build| quote(build.path())).collect();
-                    complain(&format!("not kept, build again: {}", names.join(", ")));
+                    let place = title(kept, &here());
+                    complain(&format!(
+                        "not kept, build again in {place}: {}",
+                        names.join(", ")
+                    ));
                 }
             }
             Err(error) => {

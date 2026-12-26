@@ -389,8 +389,14 @@ impl Judge<'_> {
 
     /// Why nothing at all can be removed from the repository.
     fn protection(&self) -> Option<String> {
-        let reason = "its repository is write protected";
-        (!is_writable(&self.repository.common)).then(|| reason.to_owned())
+        let reason = if !is_writable(&self.repository.common) {
+            "its repository is write protected"
+        } else if self.repository.has_unreadable_records {
+            "a record of an earlier run cannot be read, so undo would not work"
+        } else {
+            return None;
+        };
+        Some(reason.to_owned())
     }
 
     fn is_merged(&self, oid: &Oid) -> bool {

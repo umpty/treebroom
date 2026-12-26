@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree};
+use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree, is_being_collected};
 use crate::error::{Error, Result};
 use crate::examine::{Findings, Halves};
 use crate::git;
@@ -46,7 +46,7 @@ impl Run<'_> {
             return Ok(Outcome::Left(reason));
         }
         let mut commits = item.findings.visited.clone();
-        commits.extend(item.commit.clone());
+        commits.extend_from_slice(&item.findings.left_behind);
         let branch = match (&item.branch, &item.commit) {
             (Some(name), Some(commit)) if removes_branch(item) => {
                 let log = repository.log(name)?;
@@ -57,10 +57,7 @@ impl Run<'_> {
                 Some(PlannedBranch {
                     name: name.clone(),
                     commit: commit.clone(),
-                    log: repository
-                        .common
-                        .join("logs")
-                        .join(git::joined("refs/heads/", name)),
+                    log: repository.log_as_file(name)?,
                 })
             }
             _ => None,
@@ -79,6 +76,7 @@ impl Run<'_> {
                 has_files,
             }),
             branch,
+            needed: item.commit.iter().cloned().collect(),
             commits,
             bytes: item.findings.bytes,
         })?;
@@ -117,6 +115,9 @@ impl Run<'_> {
         item: &Item,
         worktree: Option<&Linked>,
     ) -> Result<Option<String>> {
+        if is_being_collected(&repository.common) {
+            return Ok(Some("git is cleaning up the repository now".to_owned()));
+        }
         if let Some(name) = item.branch.as_ref().filter(|_| removes_branch(item)) {
             let own = worktree.map(|worktree| worktree.admin.as_path());
             if checked_out(&repository.common, own)?.contains(name) {
@@ -169,6 +170,11 @@ fn take(
         if let Some(difference) = difference(&item.findings, &now) {
             return Ok(Some(difference));
         }
+    }
+    if !kept.is_held()? {
+        return Ok(Some(
+            "git removed objects from the repository meanwhile".to_owned(),
+        ));
     }
     kept.take_branch()?;
     Ok(None)

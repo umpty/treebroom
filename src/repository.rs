@@ -58,6 +58,9 @@ pub(crate) struct Repository {
     pub(crate) busy: HashSet<OsString>,
     pub(crate) config: Config,
     pub(crate) disposable: Vec<String>,
+    /// Whether a record of an earlier run cannot be read, so that nobody knows
+    /// what else belongs to it.
+    pub(crate) has_unreadable_records: bool,
     /// Whether references are kept in tables instead of files.
     pub(crate) tables: bool,
     /// Whether files outside the worktrees set attributes.
@@ -237,6 +240,7 @@ impl Repository {
             stashes: stashes(place)?,
             busy,
             disposable: patterns(&choices.disposable, &config, "treebroom.disposable"),
+            has_unreadable_records: false,
             keep: patterns(&choices.keep, &config, "treebroom.keep"),
             tables,
             has_attributes: has_attributes(common),
@@ -441,6 +445,19 @@ impl Repository {
         }
         reflog::read(&self.common.join("logs").join(name))
     }
+
+    /// The same, in the form in which git writes it into a file.
+    pub(crate) fn log_as_file(&self, branch: &OsStr) -> Result<Vec<u8>> {
+        let name = git::joined(HEADS, branch);
+        if self.tables {
+            return reflog::as_file(self.place(), &name);
+        }
+        let file = self.common.join("logs").join(name);
+        match fs::read(&file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            result => result.map_err(Error::file(file)),
+        }
+    }
 }
 
 /// The places next to `.gitattributes` where git looks for attributes. A git
@@ -548,7 +565,11 @@ pub(crate) fn is_writable(directory: &Path) -> bool {
 pub(crate) fn checked_out(common: &Path, but: Option<&Path>) -> Result<HashSet<OsString>> {
     let mut admins = vec![common.to_owned()];
     match fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => admins.extend(entries.flatten().map(|entry| entry.path())),
+        Ok(entries) => {
+            let entries = entries.flatten().map(|entry| entry.path());
+            // Anything else in there is no worktree.
+            admins.extend(entries.filter(|admin| admin.join("gitdir").exists()));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::file(common.join("worktrees"))(error)),
     }
