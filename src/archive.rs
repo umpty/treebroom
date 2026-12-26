@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,9 @@ pub(crate) struct Record {
     pub(crate) branch: Option<KeptBranch>,
     /// Space that is still taken.
     pub(crate) bytes: u64,
+    /// When a run first found that its time is over.
+    #[serde(default)]
+    pub(crate) due: Option<u64>,
 }
 
 /// How far a removal is. A program can be killed in each of them.
@@ -119,6 +123,8 @@ pub(crate) struct Kept {
     pub(crate) run: String,
     number: u64,
     has_taken_branch: bool,
+    /// The objects that a reference holds since this run.
+    held: Vec<Oid>,
     pub(crate) record: Record,
 }
 
@@ -203,6 +209,8 @@ pub(crate) struct Plan<'a> {
     pub(crate) time: u64,
     pub(crate) worktree: Option<PlannedWorktree>,
     pub(crate) branch: Option<PlannedBranch>,
+    /// The commits that are checked out, which have to be there.
+    pub(crate) needed: Vec<Oid>,
     /// Commits to keep, some of which may be gone already.
     pub(crate) commits: Vec<Oid>,
     pub(crate) bytes: u64,
@@ -219,8 +227,8 @@ pub(crate) struct PlannedWorktree {
 pub(crate) struct PlannedBranch {
     pub(crate) name: OsString,
     pub(crate) commit: Oid,
-    /// The file in which git logs it, when there is one.
-    pub(crate) log: PathBuf,
+    /// Its log, in the form in which git keeps it as a file.
+    pub(crate) log: Vec<u8>,
 }
 
 impl Kept {
@@ -235,12 +243,7 @@ impl Kept {
         let branch = match plan.branch {
             Some(branch) => {
                 let log = part(plan.common, plan.run, number, BRANCH_LOG);
-                match fs::copy(&branch.log, &log) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(Error::file(branch.log)(error));
-                    }
-                    _ => {}
-                }
+                fs::write(&log, branch.log).map_err(Error::file(log))?;
                 Some(KeptBranch {
                     settings: settings(plan.common, &branch.name)?,
                     name: Bytes::new(&branch.name),
@@ -256,11 +259,12 @@ impl Kept {
             had_files: worktree.has_files,
             builds: Vec::new(),
         });
-        let kept = Self {
+        let mut kept = Self {
             common: plan.common.to_owned(),
             run: plan.run.to_owned(),
             number,
             has_taken_branch: false,
+            held: Vec::new(),
             record: Record {
                 version: VERSION,
                 time: plan.time,
@@ -268,10 +272,11 @@ impl Kept {
                 worktree,
                 branch,
                 bytes: plan.bytes,
+                due: None,
             },
         };
         kept.save()?;
-        kept.hold(plan.commits)?;
+        kept.hold(&plan.needed, plan.commits)?;
         Ok(kept)
     }
 
@@ -300,23 +305,66 @@ impl Kept {
         write().map_err(Error::file(path))
     }
 
-    /// Makes one reference that leads to all the commits, by a commit that has
-    /// them as parents.
-    fn hold(&self, mut commits: Vec<Oid>) -> Result<()> {
+    /// Makes one reference that leads to all the commits. Git may be removing
+    /// objects at the same time, so it looks afterwards whether they are there.
+    fn hold(&mut self, needed: &[Oid], mut commits: Vec<Oid>) -> Result<()> {
+        const ATTEMPTS: usize = 3;
+        commits.extend_from_slice(needed);
         commits.sort();
         commits.dedup();
-        let place = Place::Repository(&self.common);
-        let answer = Git::new(place, "cat-file")
+        for _ in 0..ATTEMPTS {
+            let there = self.there(&commits)?;
+            if !needed.iter().all(|oid| there.contains(oid)) {
+                break;
+            }
+            if there.is_empty() {
+                return Ok(());
+            }
+            self.held = self.refer_to(there)?;
+            if self.is_held()? {
+                return Ok(());
+            }
+        }
+        Err(Error::Refused(format!(
+            "{} loses objects at this moment",
+            quote(&self.common)
+        )))
+    }
+
+    /// Which of these commits the repository has.
+    fn there(&self, commits: &[Oid]) -> Result<Vec<Oid>> {
+        let answer = Git::new(Place::Repository(&self.common), "cat-file")
             .args(["--batch-check=%(objectname) %(objecttype)"])
-            .input(git::listed(&commits))
+            .input(git::listed(commits))
             .run()?;
         let there = git::lines(&answer).filter_map(|line| line.strip_suffix(b" commit"));
-        let parents: Vec<String> = there
-            .map(|oid| format!("parent {}\n", String::from_utf8_lossy(oid)))
-            .collect();
-        if parents.is_empty() {
-            return Ok(());
+        Ok(there.filter_map(Oid::parse).collect())
+    }
+
+    /// Looks once more whether everything is held. Only the commit that holds the
+    /// others can be written again.
+    pub(crate) fn hold_on(&mut self) -> Result<bool> {
+        if self.is_held()? {
+            return Ok(true);
         }
+        let others = self.held.split_last().map_or_default(|(_, others)| others);
+        let there = self.there(others)?;
+        if there.len() != others.len() {
+            return Ok(false);
+        }
+        self.held = self.refer_to(there)?;
+        self.is_held()
+    }
+
+    /// Whether everything that the reference should hold is still there.
+    fn is_held(&self) -> Result<bool> {
+        Ok(self.there(&self.held)?.len() == self.held.len())
+    }
+
+    /// Writes a commit that has all the others as parents, and a reference to
+    /// it. Gives everything that has to last.
+    fn refer_to(&self, mut commits: Vec<Oid>) -> Result<Vec<Oid>> {
+        let place = Place::Repository(&self.common);
         let write = |kind: &str, content: String| {
             let answer = Git::new(place, "hash-object")
                 .args(["-t", kind, "-w", "--stdin"])
@@ -326,17 +374,20 @@ impl Kept {
         };
         let tree = write("tree", String::new())?;
         let person = format!("treebroom <treebroom@localhost> {} +0000", self.record.time);
+        let parents = commits.iter().fold(String::new(), |list, commit| {
+            list + "parent " + commit.as_str() + "\n"
+        });
         let commit = write(
             "commit",
             format!(
-                "tree {}\n{}author {person}\ncommitter {person}\n\nKept by treebroom for undo\n",
+                "tree {}\n{parents}author {person}\ncommitter {person}\n\nKept by treebroom for undo\n",
                 tree.as_str(),
-                parents.concat()
             ),
         )?;
         let reference = self.reference();
         git::run(place, "update-ref", [&reference, commit.as_str()])?;
-        Ok(())
+        commits.push(commit);
+        Ok(commits)
     }
 
     pub(crate) fn files(&self) -> PathBuf {
@@ -356,31 +407,35 @@ impl Kept {
         self.common.join("worktrees").join(worktree.name.name())
     }
 
-    /// Takes the worktree away by renaming its two halves.
+    /// Takes the worktree away by renaming its two halves. What git keeps goes
+    /// first: git forgets it as soon as the files are gone, and files without it
+    /// are only files.
     pub(crate) fn take_worktree(&mut self) -> Result<()> {
         let Some(worktree) = self.record.worktree.clone() else {
             return Ok(());
         };
-        let home = worktree.path.path();
-        if worktree.had_files {
-            match fs::rename(&home, self.files()) {
-                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                    let name = format!("{KEPT_BESIDE}{}-{}", self.run, self.number);
-                    let beside = home.with_file_name(name);
-                    if let Some(worktree) = &mut self.record.worktree {
-                        worktree.beside = Some(Bytes::new(&beside));
-                    }
-                    self.save()?;
-                    fs::rename(&home, &beside).map_err(Error::file(&home))?;
-                }
-                result => result.map_err(Error::file(&home))?,
-            }
-            if exists(&home) || !exists(&self.files()) {
-                return Err(Error::Refused(format!("{} did not move", quote(&home))));
-            }
-        }
         let admin = self.home_admin(&worktree);
-        fs::rename(&admin, self.admin()).map_err(Error::file(admin))
+        fs::rename(&admin, self.admin()).map_err(Error::file(admin))?;
+        if !worktree.had_files {
+            return Ok(());
+        }
+        let home = worktree.path.path();
+        match fs::rename(&home, self.files()) {
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                let name = format!("{KEPT_BESIDE}{}-{}", self.run, self.number);
+                let beside = home.with_file_name(name);
+                if let Some(worktree) = &mut self.record.worktree {
+                    worktree.beside = Some(Bytes::new(&beside));
+                }
+                self.save()?;
+                fs::rename(&home, &beside).map_err(Error::file(&home))?;
+            }
+            result => result.map_err(Error::file(&home))?,
+        }
+        if exists(&home) || !exists(&self.files()) {
+            return Err(Error::Refused(format!("{} did not move", quote(&home))));
+        }
+        Ok(())
     }
 
     /// Deletes the branch, if it still points to the same commit.
@@ -463,18 +518,19 @@ impl Kept {
                 _ = delete(&files.join(build.path()));
             }
         }
+        // The other way round than it went, see take_worktree.
         let home = worktree.path.path();
-        if exists(&self.admin()) {
-            let mut admin = self.home_admin(worktree);
-            if exists(&admin) {
-                admin = self.other_admin(worktree, is_away.then_some(files.as_path()))?;
-            }
-            private_parent(&admin)?;
-            fs::rename(self.admin(), &admin).map_err(Error::file(&admin))?;
-        }
+        let admin = self.free_admin(worktree)?;
         if is_away {
             private_parent(&home)?;
             fs::rename(&files, &home).map_err(Error::file(&home))?;
+        }
+        if exists(&self.admin()) {
+            if admin != self.home_admin(worktree) && worktree.had_files {
+                point_to(&home, &admin)?;
+            }
+            private_parent(&admin)?;
+            fs::rename(self.admin(), &admin).map_err(Error::file(&admin))?;
         }
         if worktree.had_files {
             // The repository may have moved since.
@@ -502,9 +558,17 @@ impl Kept {
         found.is_some() && found == fs::canonicalize(&self.common).ok()
     }
 
-    /// Finds another name for the directory git keeps for a worktree, because
-    /// a newer worktree has the old one, and writes it into the files.
-    fn other_admin(&self, worktree: &KeptWorktree, files: Option<&Path>) -> Result<PathBuf> {
+    /// The place for the directory git keeps for the worktree: the old one, or
+    /// one with another name when a newer worktree has that.
+    fn free_admin(&self, worktree: &KeptWorktree) -> Result<PathBuf> {
+        let admin = self.home_admin(worktree);
+        if !exists(&self.admin()) || !exists(&admin) {
+            return Ok(admin);
+        }
+        // Git itself can leave empty directories behind that belong to nothing.
+        if !exists(&admin.join("gitdir")) && remove_empty(&admin) {
+            return Ok(admin);
+        }
         let name = worktree.name.name();
         if exists(&self.admin().join("modules")) {
             return Err(Error::Refused(format!(
@@ -513,26 +577,12 @@ impl Kept {
             )));
         }
         let folder = self.common.join("worktrees");
-        let free = (2..).map(|number| {
+        let mut free = (2..).map(|number| {
             let mut other = name.clone();
             other.push(format!("-{number}"));
             folder.join(other)
         });
-        let admin = free
-            .into_iter()
-            .find(|path| !exists(path))
-            .unwrap_or(folder);
-        if let Some(files) = files {
-            let dot = files.join(".git");
-            let content = fs::read(&dot).map_err(Error::file(&dot))?;
-            let old = Path::new(OsStr::from_bytes(content.trim_ascii_end()));
-            let mut changed = old
-                .with_file_name(admin.file_name().unwrap_or_default())
-                .into_os_string();
-            changed.push("\n");
-            fs::write(&dot, changed.as_bytes()).map_err(Error::file(&dot))?;
-        }
-        Ok(admin)
+        Ok(free.find(|path| !exists(path)).unwrap_or(admin))
     }
 
     fn restore_branch(&self, branch: &KeptBranch) -> Result<()> {
@@ -561,14 +611,20 @@ impl Kept {
             )));
         }
         // What follows is repeated when an undo was killed on the way.
+        let log = self.common.join("logs").join(&reference);
         if found.is_none() {
-            let nothing = "0".repeat(branch.commit.len());
-            Git::new(place, "update-ref")
-                .args(["--create-reflog", "-m", BROUGHT_BACK])
-                .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
-                .run()?;
+            let steps = fs::read(self.part(BRANCH_LOG)).unwrap_or_default();
+            if self.has_tables()? && !steps.is_empty() {
+                self.replay(&steps, branch, &name)?;
+            } else {
+                let nothing = "0".repeat(branch.commit.len());
+                Git::new(place, "update-ref")
+                    .args(["--create-reflog", "-m", BROUGHT_BACK])
+                    .args([&reference, OsStr::new(&branch.commit), OsStr::new(&nothing)])
+                    .run()?;
+            }
         }
-        self.restore_log(&self.common.join("logs").join(&reference))?;
+        self.restore_log(&log)?;
         let there = settings(&self.common, &name)?;
         for (key, value) in branch
             .settings
@@ -589,6 +645,50 @@ impl Kept {
         Ok(())
     }
 
+    /// Whether references and their logs are kept in tables instead of files.
+    fn has_tables(&self) -> Result<bool> {
+        let place = Place::Repository(&self.common);
+        let output = Git::new(place, "config")
+            .args(["--get", "extensions.refstorage"])
+            .output()?;
+        Ok(output.stdout.trim_ascii() == b"reftable")
+    }
+
+    /// Makes a branch again step by step, as its log tells, because a table
+    /// cannot be written like a file. It gets its name at the end, so that a
+    /// branch that is not complete has another one.
+    fn replay(&self, steps: &[u8], branch: &KeptBranch, name: &OsStr) -> Result<()> {
+        let place = Place::Repository(&self.common);
+        let other = format!("treebroom-{}-{}", self.run, self.number);
+        let reference = format!("refs/heads/{other}");
+        git::run(place, "update-ref", ["-d", &reference])?;
+        let mut last = "0".repeat(branch.commit.len());
+        for step in git::lines(steps).filter_map(reflog::Step::parse) {
+            let mut update = Git::new(place, "update-ref")
+                .env("GIT_COMMITTER_NAME", step.name)
+                .env("GIT_COMMITTER_EMAIL", step.mail)
+                .env("GIT_COMMITTER_DATE", step.date)
+                .args(["--create-reflog"]);
+            if !step.message.is_empty() {
+                update = update.args([OsStr::new("-m"), step.message]);
+            }
+            update.args([&*reference, step.new.as_str(), &last]).run()?;
+            step.new.as_str().clone_into(&mut last);
+        }
+        if last != branch.commit {
+            let arguments = [
+                "--create-reflog",
+                "-m",
+                BROUGHT_BACK,
+                &reference,
+                &branch.commit,
+            ];
+            git::run(place, "update-ref", arguments)?;
+        }
+        let arguments = [OsStr::new("-m"), OsStr::new(&other), name];
+        git::run(place, "branch", arguments).map(drop)
+    }
+
     /// Puts the old log of a branch in the place of the one that began when it
     /// was brought back.
     fn restore_log(&self, log: &Path) -> Result<()> {
@@ -603,8 +703,29 @@ impl Kept {
         fs::rename(&copy, log).map_err(Error::file(log))
     }
 
+    /// Writes down when a run first found that the time of this copy is over, or
+    /// takes that back.
+    pub(crate) fn mark_due(&mut self, due: Option<u64>) -> Result<()> {
+        self.record.due = due;
+        self.save()
+    }
+
     /// Deletes for good what is still kept.
     pub(crate) fn delete(&mut self) -> Result<()> {
+        let beside = self
+            .record
+            .worktree
+            .as_ref()
+            .and_then(|worktree| worktree.beside.as_ref());
+        if let Some(beside) = beside.map(Bytes::path) {
+            let around = beside.parent().unwrap_or(&beside);
+            if !exists(around) || (self.record.state == Stage::Kept && !exists(&beside)) {
+                return Err(Error::Refused(format!(
+                    "{} is not there, its disk may be missing",
+                    quote(&beside)
+                )));
+            }
+        }
         self.record.state = Stage::Deleting;
         self.save()?;
         if self.record.worktree.is_some() {
@@ -640,15 +761,24 @@ fn part(common: &Path, run: &str, number: u64, kind: &str) -> PathBuf {
     common.join(FOLDER).join(format!("{run}.{number}.{kind}"))
 }
 
-/// Everything that is kept in a repository, oldest first.
-pub(crate) fn kept(common: &Path) -> Result<Vec<Kept>> {
+/// What a repository keeps for undo.
+#[derive(Debug, Default)]
+pub(crate) struct Archive {
+    /// Oldest first.
+    pub(crate) kept: Vec<Kept>,
+    /// Records that this version cannot read. What they stand for is left alone.
+    pub(crate) unreadable: Vec<Error>,
+}
+
+/// Reads every record of a repository. One that cannot be read hides no other.
+pub(crate) fn read(common: &Path) -> Result<Archive> {
     let folder = common.join(FOLDER);
     let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Archive::default()),
         Err(error) => return Err(Error::file(folder)(error)),
     };
-    let mut all = Vec::new();
+    let mut archive = Archive::default();
     for entry in entries {
         let file = entry.map_err(Error::file(&folder))?.path();
         let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
@@ -661,28 +791,76 @@ pub(crate) fn kept(common: &Path) -> Result<Vec<Kept>> {
         ) else {
             continue;
         };
-        let content = fs::read(&file).map_err(Error::file(&file))?;
-        let record: Record = serde_json::from_slice(&content)
-            .map_err(|error| Error::file(&file)(io::Error::other(error)))?;
-        if record.version != VERSION {
-            return Err(Error::Refused(format!(
-                "{} was written by another version of treebroom",
-                quote(file)
-            )));
+        match read_record(&file) {
+            Ok(record) => archive.kept.push(Kept {
+                common: common.to_owned(),
+                run: run.to_owned(),
+                number,
+                has_taken_branch: false,
+                held: Vec::new(),
+                record,
+            }),
+            Err(error) => archive.unreadable.push(error),
         }
-        all.push(Kept {
-            common: common.to_owned(),
-            run: run.to_owned(),
-            number,
-            has_taken_branch: false,
-            record,
-        });
     }
-    all.sort_by(|one, other| (&one.run, one.number).cmp(&(&other.run, other.number)));
-    Ok(all)
+    let order = |kept: &Kept| (kept.run.clone(), kept.number);
+    archive.kept.sort_by_key(order);
+    Ok(archive)
 }
 
-/// The settings of one branch in the configuration of the repository.
+fn read_record(file: &Path) -> Result<Record> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    let wrong = |error| Error::file(file)(io::Error::other(error));
+    let content = fs::read(file).map_err(Error::file(file))?;
+    // The version comes first, because the rest may have another form.
+    let Versioned { version } = serde_json::from_slice(&content).map_err(wrong)?;
+    if version != VERSION {
+        return Err(Error::Refused(format!(
+            "{} was written by another version of treebroom",
+            quote(file)
+        )));
+    }
+    serde_json::from_slice(&content).map_err(wrong)
+}
+
+/// Whether git is removing objects that nothing leads to. It leaves this file
+/// behind when it is killed, and does not believe it after half a day either.
+pub(crate) fn is_being_collected(common: &Path) -> bool {
+    const BELIEVED: Duration = Duration::from_hours(12);
+    ["gc.pid", "objects/maintenance.lock"].iter().any(|file| {
+        let modified = fs::metadata(common.join(file)).and_then(|file| file.modified());
+        modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age < BELIEVED))
+    })
+}
+
+/// Writes into the files of a worktree which directory git keeps for it.
+fn point_to(files: &Path, admin: &Path) -> Result<()> {
+    let dot = files.join(".git");
+    let content = fs::read(&dot).map_err(Error::file(&dot))?;
+    let old = Path::new(OsStr::from_bytes(content.trim_ascii_end()));
+    let mut changed = old
+        .with_file_name(admin.file_name().unwrap_or_default())
+        .into_os_string();
+    changed.push("\n");
+    fs::write(&dot, changed.as_bytes()).map_err(Error::file(&dot))
+}
+
+/// Removes a directory that holds nothing but directories, and tells whether it
+/// is gone.
+fn remove_empty(directory: &Path) -> bool {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !remove_empty(&entry.path()) {
+            return false;
+        }
+    }
+    fs::remove_dir(directory).is_ok()
+}
+
+/// The settings of one branch in the configuration of the repository. One
+/// without a value means yes.
 fn settings(common: &Path, branch: &OsStr) -> Result<Vec<(Bytes, Bytes)>> {
     let answer = git::run(
         Place::Repository(common),
@@ -692,8 +870,11 @@ fn settings(common: &Path, branch: &OsStr) -> Result<Vec<(Bytes, Bytes)>> {
     let mut section = git::joined("branch.", branch);
     section.push(".");
     let setting = |part: &[u8]| {
-        let end = part.iter().position(|byte| *byte == b'\n')?;
-        let (key, value) = (&part[..end], &part[end + 1..]);
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let (key, value) = match end {
+            Some(end) => (&part[..end], &part[end + 1..]),
+            None => (part, &b"true"[..]),
+        };
         let variable = key.strip_prefix(section.as_bytes())?;
         (!variable.contains(&b'.')).then(|| {
             (
@@ -755,6 +936,50 @@ mod tests {
         ] {
             assert_eq!(run_name(time), name);
         }
+    }
+
+    /// Between the two steps a program can be killed, and git then forgets what
+    /// it keeps of a worktree without files.
+    #[test]
+    fn what_git_keeps_goes_first_and_comes_back_last() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("repo/.git");
+        let home = root.path().join("work");
+        fs::create_dir_all(common.join("worktrees/work")).unwrap();
+        fs::create_dir(common.join(FOLDER)).unwrap();
+        let mut kept = Kept {
+            common: common.clone(),
+            run: "run".to_owned(),
+            number: 1,
+            has_taken_branch: false,
+            held: Vec::new(),
+            record: Record {
+                version: VERSION,
+                time: 0,
+                state: Stage::Removing,
+                worktree: Some(KeptWorktree {
+                    path: Bytes::new(&home),
+                    name: Bytes::Text("work".to_owned()),
+                    beside: None,
+                    had_files: true,
+                    builds: Vec::new(),
+                }),
+                branch: None,
+                bytes: 0,
+                due: None,
+            },
+        };
+        // Without files the second step fails.
+        assert!(kept.take_worktree().is_err());
+        assert!(exists(&kept.admin()) && !exists(&common.join("worktrees/work")));
+        // A file in the way of the first step stops the second one.
+        fs::create_dir(kept.files()).unwrap();
+        fs::write(root.path().join("file"), "").unwrap();
+        if let Some(worktree) = &mut kept.record.worktree {
+            worktree.path = Bytes::new(root.path().join("file/work"));
+        }
+        assert!(kept.restore().is_err());
+        assert!(exists(&kept.admin()));
     }
 
     #[test]

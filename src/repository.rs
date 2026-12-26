@@ -42,6 +42,8 @@ pub(crate) struct Choices {
     pub(crate) bases: Vec<OsString>,
     pub(crate) keep: Vec<String>,
     pub(crate) disposable: Vec<String>,
+    /// Whether what common tools make again may go as well.
+    pub(crate) generated: bool,
 }
 
 #[derive(Debug)]
@@ -58,6 +60,9 @@ pub(crate) struct Repository {
     pub(crate) busy: HashSet<OsString>,
     pub(crate) config: Config,
     pub(crate) disposable: Vec<String>,
+    /// Whether a record of an earlier run cannot be read, so that nobody knows
+    /// what else belongs to it.
+    pub(crate) has_unreadable_records: bool,
     /// Whether references are kept in tables instead of files.
     pub(crate) tables: bool,
     /// Whether files outside the worktrees set attributes.
@@ -73,6 +78,8 @@ pub(crate) struct Repository {
 pub(crate) struct Base {
     pub(crate) name: OsString,
     pub(crate) oid: Oid,
+    /// What git was asked for to find the commit.
+    asked: OsString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +132,8 @@ pub(crate) enum State {
     Unreachable,
     /// Something else is where the files should be.
     Replaced,
+    /// The files are there and look for the repository where it was before.
+    Unlinked(PathBuf),
     /// The files were moved by hand and still point here.
     Moved(PathBuf),
 }
@@ -236,7 +245,8 @@ impl Repository {
             bases: Vec::new(),
             stashes: stashes(place)?,
             busy,
-            disposable: patterns(&choices.disposable, &config, "treebroom.disposable"),
+            disposable: disposable(choices, &config),
+            has_unreadable_records: false,
             keep: patterns(&choices.keep, &config, "treebroom.keep"),
             tables,
             has_attributes: has_attributes(common),
@@ -374,15 +384,12 @@ impl Repository {
             names.clone_from(&asked);
         }
         for name in names {
-            let Some((name, oid)) = self.resolve(&name)? else {
+            let Some(found) = self.resolve(&name)? else {
                 continue;
             };
-            if !self
-                .bases
-                .iter()
-                .any(|base| base.oid == oid && base.name == name)
-            {
-                self.bases.push(Base { name, oid });
+            let is_known = |base: &Base| base.oid == found.oid && base.name == found.name;
+            if !self.bases.iter().any(is_known) {
+                self.bases.push(found);
             }
         }
         if self.bases.is_empty() && !asked.is_empty() {
@@ -397,7 +404,7 @@ impl Repository {
     }
 
     /// The commit of a base, and its own name instead of that of a HEAD.
-    fn resolve(&self, name: &OsStr) -> Result<Option<(OsString, Oid)>> {
+    fn resolve(&self, name: &OsStr) -> Result<Option<Base>> {
         let mut full = name.to_owned();
         for start in [HEADS, REMOTES] {
             let candidate = git::joined(start, name);
@@ -430,7 +437,34 @@ impl Repository {
             Some(real) if symbolic.status.success() => OsString::from_vec(real.to_vec()),
             _ => name.to_owned(),
         };
-        Ok(Some((name, oid)))
+        Ok(Some(Base {
+            name,
+            oid,
+            asked: target,
+        }))
+    }
+
+    /// Whether every base still contains what it contained when the repository
+    /// was read. What was merged into it then may be gone otherwise.
+    pub(crate) fn bases_stand(&self) -> Result<bool> {
+        for base in &self.bases {
+            let output = Git::new(self.place(), "rev-parse")
+                .args(["--verify", "--quiet", "--end-of-options"])
+                .args([&base.asked])
+                .output()?;
+            let Ok(now) = Oid::from_answer("rev-parse", &output.stdout) else {
+                return Ok(false);
+            };
+            let stands = now == base.oid
+                || Git::new(self.place(), "merge-base")
+                    .args(["--is-ancestor"])
+                    .args([&base.oid, &now])
+                    .ask()?;
+            if !stands {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The last thing that happened to a branch.
@@ -440,6 +474,19 @@ impl Repository {
             return reflog::ask(self.place(), &name);
         }
         reflog::read(&self.common.join("logs").join(name))
+    }
+
+    /// The same, in the form in which git writes it into a file.
+    pub(crate) fn log_as_file(&self, branch: &OsStr) -> Result<Vec<u8>> {
+        let name = git::joined(HEADS, branch);
+        if self.tables {
+            return reflog::as_file(self.place(), &name);
+        }
+        let file = self.common.join("logs").join(name);
+        match fs::read(&file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            result => result.map_err(Error::file(file)),
+        }
     }
 }
 
@@ -454,6 +501,37 @@ fn has_attributes(common: &Path) -> bool {
         .into_iter()
         .all(is_missing);
     !has_none || common.join("info/attributes").exists()
+}
+
+/// What common tools make again, although nothing in it says so.
+const GENERATED: [&str; 11] = [
+    "dist",
+    "coverage",
+    ".turbo",
+    ".nuxt",
+    ".angular",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".terraform",
+    "*.tsbuildinfo",
+    ".eslintcache",
+    "logs",
+];
+
+fn disposable(choices: &Choices, config: &Config) -> Vec<String> {
+    let mut all = patterns(&choices.disposable, config, "treebroom.disposable");
+    let configured = config.last("treebroom.generated");
+    // Git takes a setting without a value for yes.
+    let is_yes = |value: &OsStr| {
+        let value = value.to_ascii_lowercase();
+        ["", "true", "yes", "on", "1"]
+            .iter()
+            .any(|yes| value == *yes)
+    };
+    if choices.generated || configured.is_some_and(is_yes) {
+        all.extend(GENERATED.map(str::to_owned));
+    }
+    all
 }
 
 fn patterns(chosen: &[String], config: &Config, name: &str) -> Vec<String> {
@@ -548,7 +626,11 @@ pub(crate) fn is_writable(directory: &Path) -> bool {
 pub(crate) fn checked_out(common: &Path, but: Option<&Path>) -> Result<HashSet<OsString>> {
     let mut admins = vec![common.to_owned()];
     match fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => admins.extend(entries.flatten().map(|entry| entry.path())),
+        Ok(entries) => {
+            let entries = entries.flatten().map(|entry| entry.path());
+            // Anything else in there is no worktree.
+            admins.extend(entries.filter(|admin| admin.join("gitdir").exists()));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::file(common.join("worktrees"))(error)),
     }
@@ -597,10 +679,12 @@ fn state(admin: &Path, path: &Path, seen: &[(PathBuf, PathBuf)]) -> Result<State
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             let link = discover::link(path)?;
-            return Ok(if link.as_ref().is_some_and(points_here) {
-                State::Present
-            } else {
-                State::Replaced
+            return Ok(match link {
+                Some(link) if points_here(&link) => State::Present,
+                Some(Link::Orphan(target)) if target.file_name() == admin.file_name() => {
+                    State::Unlinked(target)
+                }
+                _ => State::Replaced,
             });
         }
         Ok(_) => return Ok(State::Replaced),

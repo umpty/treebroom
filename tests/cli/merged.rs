@@ -65,7 +65,11 @@ fn a_squash_that_main_has_built_on() {
     lab.commit("repo", "drop");
     let verdict = lab.verdict("work");
     verdict.is_done();
-    assert!(verdict.reasons().contains(&commit[..9]));
+    let reason = format!(
+        "came into main with {} and changed there later",
+        &commit[..9]
+    );
+    assert!(verdict.reasons().contains(&reason), "{verdict:?}");
 }
 
 #[test]
@@ -344,6 +348,45 @@ fn a_partial_clone_fetches_nothing() {
     assert!(
         !answer.out.contains("\"removes_branch\":true"),
         "{answer:?}"
+    );
+}
+
+#[test]
+fn a_missing_object_only_hides_what_needs_it() {
+    let lab = Lab::new();
+    lab.fresh_worktree("work");
+    let text = lab.read("work/app.txt");
+    lab.write("work/app.txt", text.replace("\n30\n", "\nthirty\n"));
+    lab.commit("work", "thirty");
+    lab.git_in("work", &["push", "--quiet", "origin", "work"]);
+    lab.write("repo/app.txt", text.replace("\n3\n", "\nthree\n"));
+    lab.commit("repo", "three");
+    lab.squash_locally("work");
+    lab.git_in("repo", &["push", "--quiet", "origin", "main"]);
+    lab.git_in("server.git", &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", lab.path("server.git").display());
+    lab.git(
+        &lab.root,
+        &["clone", "--quiet", "--filter=blob:none", &url, "partial"],
+    );
+    lab.git_in("partial", &["branch", "side", "origin/work"]);
+    lab.git_in("partial", &["checkout", "--quiet", "-b", "easy"]);
+    lab.write("partial/easy.txt", "easy\n");
+    lab.commit("partial", "easy");
+    lab.git_in("partial", &["checkout", "--quiet", "main"]);
+    lab.git_in(
+        "partial",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "easy"],
+    );
+    let answer = lab.run_in("partial", &["list", "--json"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    let status = |name: &str| {
+        let lines = answer.lines();
+        lines.iter().find(|line| line["branch"] == name).unwrap()["status"].clone()
+    };
+    assert_eq!(
+        (status("easy"), status("side")),
+        ("done".into(), "unsure".into())
     );
 }
 

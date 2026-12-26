@@ -14,12 +14,20 @@ fn a_directory_that_was_deleted_by_hand() {
         let verdict = lab.verdict(name);
         assert_eq!(verdict.status(), "broken");
         assert!(
-            verdict.reasons().contains("its directory is gone"),
+            verdict.reasons().contains("its directory is not there"),
             "{verdict:?}"
         );
     }
-    let answer = lab.run(&["clean", "--yes"]);
-    assert_eq!(answer.code, Some(0), "{answer:?}");
+    // It can lie on a disk that is not mounted now.
+    let answer = lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    assert!(answer.err.contains("nothing may go"), "{answer:?}");
+    assert!(
+        lab.run(&["list"])
+            .err
+            .contains("2 worktrees without a directory")
+    );
+    assert!(lab.path("repo/.git/worktrees/work").exists() && lab.has_branch("work"));
+    assert_eq!(lab.run(&["clean", "--yes", "--missing"]).code, Some(0));
     assert_eq!(lab.git_in("repo", &["worktree", "list"]).lines().count(), 1);
     assert!(!lab.has_branch("work") && lab.has_branch("open"));
     assert_eq!(lab.run(&["undo"]).code, Some(0));
@@ -42,7 +50,7 @@ fn a_deleted_directory_whose_entry_holds_work() {
     lab.commit("work", "more");
     fs::remove_dir_all(lab.path("work")).unwrap();
     lab.verdict("work").stays_because("in no branch");
-    lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    lab.run(&["clean", "--yes", "--missing", "--forgotten", "--idle", "0"]);
     assert!(lab.path("repo/.git/worktrees/work").exists());
 }
 
@@ -64,7 +72,7 @@ fn a_disk_that_may_be_missing() {
     fs::remove_dir_all(lab.path("disk")).unwrap();
     let verdict = lab.verdict("disk/work");
     verdict.stays_because("cannot be reached, a disk may be missing");
-    lab.run(&["clean", "--yes", "--forgotten", "--idle", "0"]);
+    lab.run(&["clean", "--yes", "--missing", "--forgotten", "--idle", "0"]);
     assert!(lab.path("repo/.git/worktrees/work").exists());
 }
 
@@ -110,6 +118,28 @@ fn a_directory_that_was_copied() {
     assert!(answer.out.contains("copy  a copy of "), "{answer:?}");
     lab.run_in(".", &["clean", "--yes"]);
     assert!(lab.path("copy/work.txt").exists() && !lab.path("work").exists());
+}
+
+#[test]
+fn a_repository_that_was_renamed() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    fs::rename(lab.path("repo"), lab.path("new name")).unwrap();
+    let answer = lab.run_in("new name", &["list", "--json"]);
+    let reason = answer.lines()[0]["reasons"][0].as_str().unwrap().to_owned();
+    assert!(
+        reason.starts_with("looks for its repository at "),
+        "{answer:?}"
+    );
+    let command = reason.split_once("repair: ").unwrap().1;
+    let output = lab
+        .command("sh", &lab.root)
+        .args(["-c", command])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}: {output:?}");
+    let answer = lab.run_in("new name", &["list", "--json"]);
+    assert_eq!(answer.lines()[0]["status"], "done", "{answer:?}");
 }
 
 #[test]

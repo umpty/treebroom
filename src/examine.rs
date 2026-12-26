@@ -56,6 +56,10 @@ pub(crate) enum Reason {
     },
     LargeFiles(Paths),
     Mounted(Paths),
+    /// Files that a filter changes on the way into git.
+    Filtered(Paths),
+    /// References that only it has and that lead to no commit.
+    OwnReference(Paths),
     /// Directories of another user, which could not be deleted.
     Foreign(Paths),
     Unreadable(String),
@@ -89,6 +93,8 @@ impl Reason {
             | Self::OwnRepository(paths)
             | Self::LargeFiles(paths)
             | Self::Mounted(paths)
+            | Self::Filtered(paths)
+            | Self::OwnReference(paths)
             | Self::Foreign(paths) => paths.0.is_empty(),
             Self::InProgress(_) | Self::Submodule { .. } | Self::Unreadable(_) => false,
         }
@@ -125,6 +131,14 @@ impl std::fmt::Display for Reason {
                 write!(formatter, "{} of LFS only here: {paths}", files(paths))
             }
             Self::Mounted(paths) => write!(formatter, "something is mounted at {paths}"),
+            Self::Filtered(paths) => write!(
+                formatter,
+                "{} with content that a filter keeps out of git: {paths}",
+                files(paths)
+            ),
+            Self::OwnReference(paths) => {
+                write!(formatter, "references that only it has: {paths}")
+            }
             Self::Foreign(paths) => {
                 write!(formatter, "directories of another user in it: {paths}")
             }
@@ -133,11 +147,17 @@ impl std::fmt::Display for Reason {
     }
 }
 
+/// Build directories up to this size are kept for undo. The space is not worth
+/// what somebody may have put into them.
+const LARGEST_KEPT: u64 = 16 * 1024 * 1024;
+
 /// A directory that a build makes again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Build {
     pub(crate) path: PathBuf,
     pub(crate) bytes: u64,
+    /// Whether it is so small that it is kept for undo like everything else.
+    pub(crate) is_small: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -264,12 +284,16 @@ impl Examination<'_> {
         let mut visited: Vec<Oid> = visited.filter(|oid| !oid.is_null()).collect();
         visited.sort();
         visited.dedup();
+        // It may lead to what a reset left, when there is no log.
+        let before = fs::read(halves.admin.join("ORIG_HEAD")).unwrap_or_default();
+        visited.extend(Oid::parse(before.trim_ascii()));
         self.findings.visited = visited;
         Ok(())
     }
 
-    /// The commits of references that only this worktree has.
-    fn own_references(&self, halves: &Halves) -> Result<Vec<Oid>> {
+    /// The commits of references that only this worktree has. A reference to
+    /// something else, such as a tag with a message, is a reason to stay.
+    fn own_references(&mut self, halves: &Halves) -> Result<Vec<Oid>> {
         if !self.around.tables && !halves.admin.join("refs/worktree").exists() {
             return Ok(Vec::new());
         }
@@ -278,9 +302,20 @@ impl Examination<'_> {
             common: self.around.common,
             files: &halves.admin,
         };
-        let arguments = ["--format=%(objectname)", "refs/worktree"];
-        let answer = git::run(place, "for-each-ref", arguments)?;
-        Ok(git::lines(&answer).filter_map(Oid::parse).collect())
+        let form = "--format=%(objecttype) %(objectname) %(refname)";
+        let answer = git::run(place, "for-each-ref", [form, "refs/worktree"])?;
+        let mut commits = Vec::new();
+        let mut others = Vec::new();
+        for line in git::lines(&answer) {
+            let mut fields = line.splitn(3, |byte| *byte == b' ');
+            let (kind, oid, name) = (fields.next(), fields.next(), fields.next());
+            match (kind, oid.and_then(Oid::parse)) {
+                (Some(b"commit"), Some(oid)) => commits.push(oid),
+                _ => others.push(PathBuf::from(OsStr::from_bytes(name.unwrap_or(line)))),
+            }
+        }
+        self.found(Reason::OwnReference, others);
+        Ok(commits)
     }
 
     /// Examines what git still has of a worktree whose files are gone.
@@ -321,12 +356,12 @@ impl Examination<'_> {
         self.found(Reason::Changed, tree.within(&status.changed));
         self.found(Reason::Untracked, tree.within(&status.untracked));
         self.found(Reason::Hidden, tree.within(&hidden_changes(tree, &index)?));
-        let large = if self.has_attributes(&index) {
-            self.large_files(tree)?
-        } else {
-            Vec::new()
-        };
-        self.found(Reason::LargeFiles, tree.within(&large));
+        if self.has_attributes(&index) {
+            let (large, filtered) = with_filters(tree)?;
+            let large = self.large_files(tree, large)?;
+            self.found(Reason::LargeFiles, tree.within(&large));
+            self.found(Reason::Filtered, tree.within(&filtered));
+        }
 
         let mut submodules = Vec::new();
         for entry in links().filter(is_checked_out) {
@@ -396,17 +431,10 @@ impl Examination<'_> {
                         .inside
                         .join(path.strip_prefix(tree.files).unwrap_or(&path)),
                     bytes: walk.space.freed(),
+                    is_small: measure::is_at_most(&path, LARGEST_KEPT)?,
                 });
-                for entry in fs::read_dir(&path).map_err(Error::file(&path))? {
-                    let entry = entry.map_err(Error::file(&path))?;
-                    let metadata = entry.metadata().map_err(Error::file(entry.path()))?;
-                    if metadata.is_file()
-                        && !expected.has(&entry.file_name())
-                        && !self.is_expendable(tree, &entry.path(), &metadata)?
-                    {
-                        only_here.push(entry.path());
-                    }
-                }
+                let strangers = expected.strangers(&path).map_err(Error::file(&path))?;
+                self.judge_strangers(tree, strangers, &mut only_here)?;
                 continue;
             }
             space.add(&metadata);
@@ -431,6 +459,26 @@ impl Examination<'_> {
         self.findings
             .builds
             .sort_by(|one, other| one.path.cmp(&other.path));
+        Ok(())
+    }
+
+    /// Looks at every file that a build did not make in its directory.
+    fn judge_strangers(
+        &self,
+        tree: &Tree,
+        mut waiting: Vec<PathBuf>,
+        only_here: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        while let Some(path) = waiting.pop() {
+            let metadata = fs::symlink_metadata(&path).map_err(Error::file(&path))?;
+            if metadata.is_dir() {
+                for entry in fs::read_dir(&path).map_err(Error::file(&path))? {
+                    waiting.push(entry.map_err(Error::file(&path))?.path());
+                }
+            } else if !self.is_expendable(tree, &path, &metadata)? {
+                only_here.push(path);
+            }
+        }
         Ok(())
     }
 
@@ -476,22 +524,16 @@ impl Examination<'_> {
 
     /// Files whose content git only has a pointer to. The content is safe when
     /// the repository, which stays, holds it.
-    fn large_files(&self, tree: &Tree) -> Result<Vec<PathBuf>> {
-        let answer = Git::new(tree.place, "ls-files")
-            .env("GIT_LITERAL_PATHSPECS", "0")
-            .args(["-z", "--", ":(top,attr:filter=lfs)"])
-            .run()?;
+    fn large_files(&self, tree: &Tree, large: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         let mut only_here = Vec::new();
-        for name in parts(&answer) {
-            let path = Path::new(OsStr::from_bytes(name));
-            let Some(on_disk) = beginning(&tree.files.join(path))? else {
+        for path in large {
+            let Some(on_disk) = beginning(&tree.files.join(&path))? else {
                 continue;
             };
             if on_disk.starts_with(POINTER) {
                 continue;
             }
-            let mut object = OsString::from(":");
-            object.push(path);
+            let object = git::joined(":", path.as_os_str());
             let pointer = Git::new(tree.place, "cat-file")
                 .args(["blob"])
                 .args([object])
@@ -506,7 +548,7 @@ impl Examination<'_> {
                 fs::metadata(folder.join(&oid)).is_ok_and(|file| file.len() == size)
             });
             if !stored {
-                only_here.push(path.to_owned());
+                only_here.push(path);
             }
         }
         Ok(only_here)
@@ -591,6 +633,10 @@ impl Examination<'_> {
     fn commits_only_here(&mut self, repository: &Path, name: &Path) -> Result<()> {
         let place = without_files(repository);
         let mut why = Vec::new();
+        let own = fs::read_dir(repository.join("worktrees"));
+        if own.is_ok_and(|mut entries| entries.next().is_some()) {
+            why.push("has a worktree of its own".to_owned());
+        }
         let answer = Git::new(place, "rev-list")
             .args([
                 "--count",
@@ -858,6 +904,41 @@ fn copy_with_time(from: &Path, to: &Path) -> io::Result<()> {
     let time = fs::metadata(from)?.modified()?;
     fs::copy(from, to)?;
     fs::File::options().write(true).open(to)?.set_modified(time)
+}
+
+/// The files that go through a filter: those of LFS, and those of another one
+/// whose content is not what git would check out, such as the results in a
+/// notebook that only its author sees.
+fn with_filters(tree: &Tree) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let names = git::run(tree.place, "ls-files", ["-z"])?;
+    let answer = Git::new(tree.place, "check-attr")
+        .args(["-z", "--stdin", "filter"])
+        .input(names)
+        .run()?;
+    let (mut large, mut filtered) = (Vec::new(), Vec::new());
+    let mut fields = parts(&answer);
+    while let (Some(name), Some(_), Some(filter)) = (fields.next(), fields.next(), fields.next()) {
+        let path = PathBuf::from(OsStr::from_bytes(name));
+        match filter {
+            b"unspecified" | b"unset" | b"set" => {}
+            b"lfs" => large.push(path),
+            _ => {
+                let on_disk = tree.files.join(&path);
+                if !fs::symlink_metadata(&on_disk).is_ok_and(|metadata| metadata.is_file()) {
+                    continue;
+                }
+                let from_git = Git::new(tree.place, "cat-file")
+                    .args(["--filters"])
+                    .args([git::joined(":", path.as_os_str())])
+                    .output()?;
+                let content = fs::read(&on_disk).map_err(Error::file(on_disk))?;
+                if !from_git.status.success() || from_git.stdout != content {
+                    filtered.push(path);
+                }
+            }
+        }
+    }
+    Ok((large, filtered))
 }
 
 /// Whether two regular files hold the same bytes.

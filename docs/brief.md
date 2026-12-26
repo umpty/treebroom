@@ -56,7 +56,7 @@ Rust: it ships as one binary to people without a toolchain and has to start inst
 
 ## Updates
 
-One command installs and updates it on Linux and macOS, with the umpty installer or Homebrew. What is kept for undo is stored in each repository under `.git/treebroom`, with a version in every record. A record of another version is refused and never changed.
+One command installs and updates it on Linux and macOS, with the umpty installer or Homebrew. What is kept for undo is stored in each repository under `.git/treebroom`, with a version in every record. A record of another version is left alone and hides no other, and nothing is removed from that repository, because undo would not be complete.
 
 ## Budgets
 
@@ -82,10 +82,12 @@ Measured on Linux workers of GitHub, and on a busy Apple M4 Max for macOS. Most 
 ## When it changes files
 
 - **It changes under the program.** Every worktree is examined again right before it goes and once more after it was renamed away, where nobody works in it any more. A difference puts it back. A branch is only deleted while it points to the commit that was judged.
-- **It is killed.** Nothing is copied or deleted before the record of the removal is on disk, and both halves of a worktree move by one rename each. Every state between two steps is one that `undo` finishes, and the next run says so with the command.
+- **It is killed.** Nothing is copied or deleted before the record of the removal is on disk, and both halves of a worktree move by one rename each. What git keeps moves first and comes back last, because git forgets it when the files are missing. Every state between two steps is one that `undo` finishes, also after `git worktree prune` and `git gc`, and the next run says so with the command.
+- **Git cleans up at the same time.** Nothing is removed while `git gc` is running, and the commits that are kept are looked up again before anything goes. A base branch that was reset since the plan stops the removal.
+- **The clock is wrong.** A copy is only deleted by its age when two runs a day apart find it too old.
 - **It runs twice.** A lock per repository.
 - **Another file system.** A worktree that is not on the file system of its repository is kept next to its old place, in a directory that starts with `.treebroom-`.
-- **What is lost.** Directories that a build makes again. They need the right name next to the right project file, or the tag for cache directories, and a file directly in them that the build does not make is treated as work.
+- **What is lost.** Directories that a build makes again. They need the right name next to the right project file, or the tag for cache directories. A file directly in them that the build does not make is treated as work, and so is a folder in `build`, `bin`, `obj` and `vendor` that it does not make. Up to 16 MiB they are kept for undo.
 - **What is not seen.** A program in a container or of another user that uses a worktree. On macOS the virtual machine of Docker has files of every folder it ever shared open, so it is no evidence and is left out. A file made by hand deeper inside a build directory. The versions between the first commit of a branch and its squashed result, once the undo copy is gone.
 
 ## Choices

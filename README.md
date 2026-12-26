@@ -48,7 +48,7 @@ Every command also takes the directories to search. More examples:
 
 ```sh
 treebroom clean --forgotten --idle 90 ~/code
-treebroom clean --disposable '*.log' --disposable dist ~/code
+treebroom clean --generated --disposable '*.sqlite' ~/code
 treebroom list --json ~/code
 treebroom empty --older-than 7 ~/code
 ```
@@ -60,12 +60,17 @@ treebroom empty --older-than 7 ~/code
 - Changed, staged and untracked files.
 - Files that git ignores, unless the first worktree has the same or a build makes them again.
 - Changes to files marked `assume-unchanged` or `skip-worktree`.
-- Commits on a detached head, also those that it left behind.
+- Files with content that a filter keeps out of git, such as the results in a notebook.
+- Commits on a detached head, also those that it left behind, and references of its own.
 - A stash that was made in it. A rebase, merge, cherry-pick, revert or bisect in progress.
-- Another repository inside it, however deep. Commits, stashes and files in its submodules.
+- Another repository inside it, however deep. Commits, stashes, files and worktrees of its submodules.
 - Large files of Git LFS that the repository does not hold.
 - A lock, something mounted in it, directories of another user, write protection, or a running program that works in it.
 - Anything that cannot be examined.
+
+A worktree whose directory is not there may lie on a disk that is not mounted. It is listed as `broken`, and what git keeps of it goes only with `--missing`.
+
+Ignored files keep more worktrees than most people expect. `--generated` lets go what common tools make again: `dist`, `coverage`, `.turbo`, `.nuxt`, `.angular`, `.parcel-cache`, `.pytest_cache`, `.terraform`, `*.tsbuildinfo`, `.eslintcache` and `logs`. `--disposable` names more.
 
 ### What counts as merged
 
@@ -75,15 +80,16 @@ The base branches are the default branch of `origin` and `upstream`, and `main`,
 
 ### Undo
 
-A removed worktree is moved into `.git/treebroom` of its repository, with its index and logs, and `refs/treebroom` keeps its commits. `undo` puts everything back. `clean` deletes for good what has been there for 30 days, or for the days in `--undo-days`, and `treebroom empty` does it at once.
+A removed worktree is moved into `.git/treebroom` of its repository, with its index and logs, and `refs/treebroom` keeps its commits. `undo` puts everything back. `clean` deletes for good what has been there for 30 days, or for the days in `--undo-days`, and names it in the plan. It waits until two runs a day apart agree on that, because a clock can be wrong. `treebroom empty` does it at once.
 
-Directories that a build makes again, such as `node_modules` and `target`, are deleted right away and do not come back. The plan names them. They are only recognized next to their project file or by a [cache tag](https://bford.info/cachedir/).
+Directories of more than 16 MiB that a build makes again, such as `node_modules` and `target`, are deleted right away and do not come back. The plan names them. They are only recognized next to their project file or by a [cache tag](https://bford.info/cachedir/).
 
 ### What to know
 
 - A program that uses a worktree is seen when it belongs to you and runs on the same system. One of another user or in a container may not be.
+- A file made by hand deep inside `node_modules`, `target` or another large build directory is not noticed and goes with it. A file directly in it is noticed, and so is a folder in `build`, `bin`, `obj` or `vendor` that the build does not make.
 - After a squash the versions between the first and the last commit exist only in the undo copy.
-- `git log --all` shows the commits that are kept for undo.
+- `git log --all` shows the commits that are kept for undo, and `git push --mirror` publishes them.
 
 ### Speed
 
@@ -97,6 +103,7 @@ Directories that a build makes again, such as `node_modules` and `target`, are d
 git config --global --add treebroom.disposable '*.log'
 git config --add treebroom.base next
 git config --add treebroom.keep 'demo/*'
+git config --global treebroom.generated true
 ```
 
 ## Development

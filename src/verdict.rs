@@ -285,7 +285,7 @@ impl Judge<'_> {
             _ => Removal::Nothing,
         };
         if is_missing {
-            decision.reason = format!("its directory is gone, {}", decision.reason);
+            decision.reason = format!("its directory is not there, {}", decision.reason);
             decision.status = Status::Broken;
         }
         let has_only_ignored = decision.status == Status::Done
@@ -339,6 +339,11 @@ impl Judge<'_> {
                 "its directory cannot be reached, a disk may be missing".to_owned()
             }
             State::Replaced => "something else is where its files should be".to_owned(),
+            State::Unlinked(target) => format!(
+                "looks for its repository at {}, repair: {}",
+                quote(target),
+                repair(&worktree.path)
+            ),
             State::Moved(path) => {
                 format!(
                     "was moved to {} by hand, repair: {}",
@@ -389,8 +394,14 @@ impl Judge<'_> {
 
     /// Why nothing at all can be removed from the repository.
     fn protection(&self) -> Option<String> {
-        let reason = "its repository is write protected";
-        (!is_writable(&self.repository.common)).then(|| reason.to_owned())
+        let reason = if !is_writable(&self.repository.common) {
+            "its repository is write protected"
+        } else if self.repository.has_unreadable_records {
+            "a record of an earlier run cannot be read, so undo would not work"
+        } else {
+            return None;
+        };
+        Some(reason.to_owned())
     }
 
     fn is_merged(&self, oid: &Oid) -> bool {
@@ -496,11 +507,22 @@ impl Judge<'_> {
                     "new, no commits of its own yet",
                 ))
             }
-            Some(Merge::SameContent { base, commit }) => Ok(Decision::done(format!(
-                "all of it is in {} since {}",
-                name(&base.name),
-                commit.short()
-            ))),
+            Some(Merge::SameContent {
+                base,
+                commit,
+                is_current,
+            }) => {
+                let (base, commit) = (name(&base.name), commit.short());
+                Ok(Decision::done(if *is_current {
+                    format!("all of it is in {base} since {commit}")
+                } else {
+                    format!("all of it came into {base} with {commit} and changed there later")
+                }))
+            }
+            Some(Merge::Unknown { base, why }) => Ok(Decision::new(
+                Status::Unsure,
+                format!("cannot be compared with {}: {why}", name(&base.name)),
+            )),
             Some(Merge::Resembles {
                 base,
                 commit,

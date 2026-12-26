@@ -77,6 +77,20 @@ impl<W: Write> Text<W> {
         }
     }
 
+    /// The old copies that would be deleted for good.
+    pub(crate) fn expired(&mut self, kept: &[Kept], now: u64) -> io::Result<()> {
+        for kept in kept {
+            writeln!(
+                self.out,
+                "deleted for good: {}, removed {} ago, {}",
+                crate::clean::title(kept, &self.here),
+                age(now.saturating_sub(kept.record.time)),
+                size(kept.record.bytes)
+            )?;
+        }
+        Ok(())
+    }
+
     /// What would be removed from one repository.
     pub(crate) fn plan(&mut self, surveyed: &Surveyed) -> io::Result<()> {
         let title = self.bold(&short(surveyed.repository.directory(), &self.here));
@@ -86,11 +100,14 @@ impl<W: Write> Text<W> {
             if item.removal == Removal::Worktree && item.branch.is_some() {
                 lines.push("the branch stays".to_owned());
             }
-            if !item.builds.is_empty() {
-                let builds = item
-                    .builds
-                    .iter()
-                    .map(|build| format!("{} {}", quote(&build.path), size(build.bytes)));
+            let mut large = item
+                .builds
+                .iter()
+                .filter(|build| !build.is_small)
+                .peekable();
+            if large.peek().is_some() {
+                let builds =
+                    large.map(|build| format!("{} {}", quote(&build.path), size(build.bytes)));
                 let builds: Vec<String> = builds.collect();
                 lines.push(format!("deleted at once: {}", builds.join(", ")));
             }
@@ -220,6 +237,7 @@ struct BuildLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     path_hex: Option<String>,
     bytes: u64,
+    kept_for_undo: bool,
 }
 
 /// Writes one worktree or branch as a line of JSON.
@@ -239,6 +257,7 @@ pub(crate) fn json(
             path: path.text,
             path_hex: path.hex,
             bytes: build.bytes,
+            kept_for_undo: build.is_small,
         }
     });
     let line = Line {
