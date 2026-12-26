@@ -180,7 +180,7 @@ fn take(
             return Ok(Some(difference));
         }
     }
-    if !kept.is_held()? {
+    if !kept.hold_on()? {
         return Ok(Some(
             "git removed objects from the repository meanwhile".to_owned(),
         ));

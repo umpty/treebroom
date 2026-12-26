@@ -341,8 +341,23 @@ impl Kept {
         Ok(there.filter_map(Oid::parse).collect())
     }
 
+    /// Looks once more whether everything is held. Only the commit that holds the
+    /// others can be written again.
+    pub(crate) fn hold_on(&mut self) -> Result<bool> {
+        if self.is_held()? {
+            return Ok(true);
+        }
+        let others = self.held.split_last().map_or_default(|(_, others)| others);
+        let there = self.there(others)?;
+        if there.len() != others.len() {
+            return Ok(false);
+        }
+        self.held = self.refer_to(there)?;
+        self.is_held()
+    }
+
     /// Whether everything that the reference should hold is still there.
-    pub(crate) fn is_held(&self) -> Result<bool> {
+    fn is_held(&self) -> Result<bool> {
         Ok(self.there(&self.held)?.len() == self.held.len())
     }
 

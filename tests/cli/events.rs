@@ -125,6 +125,41 @@ fn objects_that_git_removes_at_the_same_moment() {
 }
 
 #[test]
+fn objects_that_git_removes_after_the_worktree_went() {
+    // The first is the commit that holds the others, the second is one of them.
+    for (object, is_removed) in [
+        (
+            "$(\"$real\" for-each-ref --format='%(objectname)' refs/treebroom)",
+            true,
+        ),
+        ("$(\"$real\" rev-parse refs/heads/work)", false),
+    ] {
+        let lab = Lab::new();
+        lab.squashed_worktree("work");
+        let script = format!(
+            "case \"$all\" in *' status '*) case \"$PWD\" in \\
+             */.git/treebroom/*) once mark && {{ cd \"$root/repo/.git\"; oid={object}; rest=${{oid#??}}; \\
+             mv \"objects/${{oid%\"$rest\"}}/$rest\" \"$root/lost\"; echo $oid > \"$root/oid\"; \\
+             cd \"$OLDPWD\"; }} ;; esac ;; esac"
+        );
+        let mut program = lab.spied("repo", &script);
+        let answer = Answer::new(&program.args(["clean", "--yes"]).output().unwrap());
+        assert!(lab.path("lost").exists(), "{answer:?}");
+        assert_eq!(lab.path("work").exists(), !is_removed, "{answer:?}");
+        if is_removed {
+            lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
+            assert_eq!(lab.run(&["undo"]).code, Some(0));
+            lab.git_in("work", &["log", "-1"]);
+        } else {
+            assert!(
+                lab.has_branch("work") || answer.code == Some(1),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_collection_of_garbage_that_is_under_way() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
