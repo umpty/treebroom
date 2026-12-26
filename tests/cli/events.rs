@@ -8,6 +8,15 @@ use crate::lab::{Answer, Lab, snapshot};
 
 const HOLDS: &str = "*' update-ref refs/treebroom/'*";
 
+/// Starts a program that works in a directory. It must not hold the output of
+/// the command that it interrupts.
+fn start_in(directory: &str) -> String {
+    format!(
+        "here=$PWD; cd \"$root/{directory}\"; sleep 300 < /dev/null > /dev/null 2>&1 & \\
+         echo $! > \"$root/id\"; cd \"$here\""
+    )
+}
+
 #[test]
 fn a_program_that_starts_during_the_run() {
     let lab = Lab::new();
@@ -24,10 +33,8 @@ fn a_program_that_starts_during_the_run() {
         "second",
         &["merge", "--quiet", "--no-ff", "--no-edit", "other"],
     );
-    let script = format!(
-        "case \"$all\" in {HOLDS}) once mark && (cd \"$root/other\" && \
-         nohup sleep 300 > /dev/null 2>&1 & echo $! > \"$root/id\") ;; esac"
-    );
+    let start = start_in("other");
+    let script = format!("case \"$all\" in {HOLDS}) once mark && {{ {start}; }} ;; esac");
     let mut program = lab.spied(".", &script);
     program.args(["clean", "--yes", "--json", "repo", "second"]);
     let answer = Answer::new(&program.output().unwrap());
@@ -46,10 +53,8 @@ fn a_program_that_starts_while_one_repository_takes_long() {
     let lab = Lab::new();
     lab.squashed_worktree("one");
     lab.squashed_worktree("two");
-    let script = format!(
-        "case \"$all\" in {HOLDS}) once mark && {{ (cd \"$root/two\" && \\
-         nohup sleep 300 > /dev/null 2>&1 & echo $! > \"$root/id\"); sleep 4; }} ;; esac"
-    );
+    let start = start_in("two");
+    let script = format!("case \"$all\" in {HOLDS}) once mark && {{ {start}; sleep 4; }} ;; esac");
     let output = lab.spied("repo", &script).args(["clean", "--yes"]).output();
     let answer = Answer::new(&output.unwrap());
     let id = lab.read("id");
