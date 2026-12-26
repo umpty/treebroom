@@ -86,7 +86,7 @@ Directories of more than 16 MiB that a build makes again, such as `node_modules`
 
 ### What to know
 
-- A program that uses a worktree is seen when it belongs to you and runs on the same system. One of another user or in a container may not be.
+- A program that uses a worktree is seen when it belongs to you and runs on the same system. One of another user or in a container may not be. A program that starts within the three seconds after the last look can be missed: its files come back with `undo`, and a large build directory has to be built again.
 - A file made by hand deep inside `node_modules`, `target` or another large build directory is not noticed and goes with it. A file directly in it is noticed, and so is a folder in `build`, `bin`, `obj` or `vendor` that the build does not make.
 - After a squash the versions between the first and the last commit exist only in the undo copy.
 - `git log --all` shows the commits that are kept for undo, and `git push --mirror` publishes them.

@@ -83,6 +83,7 @@ Measured on Linux workers of GitHub, and on a busy Apple M4 Max for macOS. Most 
 
 - **It changes under the program.** Every worktree is examined again right before it goes and once more after it was renamed away, where nobody works in it any more. A difference puts it back. A branch is only deleted while it points to the commit that was judged.
 - **It is killed.** Nothing is copied or deleted before the record of the removal is on disk, and both halves of a worktree move by one rename each. What git keeps moves first and comes back last, because git forgets it when the files are missing. Every state between two steps is one that `undo` finishes, also after `git worktree prune` and `git gc`, and the next run says so with the command.
+- **It cannot be undone right now.** A disk is missing, or something else has the place. `undo` checks all of that before the first change and says what is in the way, so a later one still works.
 - **Git cleans up at the same time.** Nothing is removed while `git gc` is running, and the commits that are kept are looked up again before anything goes. A base branch that was reset since the plan stops the removal.
 - **The clock is wrong.** A copy is only deleted by its age when two runs a day apart find it too old.
 - **It runs twice.** A lock per repository.

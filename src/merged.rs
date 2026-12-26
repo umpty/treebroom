@@ -39,6 +39,7 @@ pub(crate) enum Merge {
         base: Base,
         commit: Oid,
         differs: Vec<u8>,
+        how: Comparison,
     },
     /// Something that is needed to compare is missing, as in a partial clone.
     Unknown {
@@ -48,6 +49,22 @@ pub(crate) enum Merge {
     /// The commits undo each other, so there is no content to compare.
     Nothing,
     No,
+}
+
+/// What comparing a file of the base with that of the branch gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Contained,
+    Different,
+    /// A partial clone lacks the content.
+    Absent,
+    TooLarge,
+}
+
+/// The content of a file, if it can be compared.
+enum Content {
+    Is(Vec<u8>),
+    Not(Comparison),
 }
 
 impl Merge {
@@ -427,13 +444,13 @@ impl History {
             attempts += 1;
             let differs = open
                 .iter()
-                .map(|(path, now)| Ok((path, self.holds(place, &work.changes[*path], *now)?)))
-                .find(|held: &Result<_>| !matches!(held, Ok((_, true))))
+                .map(|(path, now)| Ok((path, self.compare(place, &work.changes[*path], *now)?)))
+                .find(|compared: &Result<_>| !matches!(compared, Ok((_, Comparison::Contained))))
                 .transpose()?;
             match differs {
-                Some((path, _)) => {
+                Some((path, how)) => {
                     if resembles.is_none() && paths.len() == work.changes.len() {
-                        resembles = Some((commit.clone(), path.to_vec()));
+                        resembles = Some((commit.clone(), path.to_vec(), how));
                     }
                 }
                 None if self.is_so(place, commit, work, &open)? => {
@@ -447,10 +464,11 @@ impl History {
             }
         }
         Ok(
-            resembles.map_or(Merge::No, |(commit, differs)| Merge::Resembles {
+            resembles.map_or(Merge::No, |(commit, differs, how)| Merge::Resembles {
                 base: base.clone(),
                 commit,
                 differs,
+                how,
             }),
         )
     }
@@ -479,25 +497,26 @@ impl History {
     /// Whether a file of the base contains a change without a remainder:
     /// merging the change into it again gives the same file.
     #[expect(clippy::unused_self, reason = "it belongs to the search")]
-    fn holds(
+    fn compare(
         &self,
         place: Place,
         (before, after): &(Option<File>, Option<File>),
         now: Option<&File>,
-    ) -> Result<bool> {
+    ) -> Result<Comparison> {
         const REGULAR: [&[u8]; 2] = [b"100644", b"100755"];
         let (Some(before), Some(after), Some(now)) = (before, after, now) else {
-            return Ok(false);
+            return Ok(Comparison::Different);
         };
         let regular = |file: &File| REGULAR.contains(&file.mode.as_slice());
         if !(regular(before) && regular(after) && regular(now)) || now.mode != after.mode {
-            return Ok(false);
+            return Ok(Comparison::Different);
         }
         let mut files = Vec::new();
         let mut contents = Vec::new();
         for file in [now, before, after] {
-            let Some(content) = content(place, &file.oid)? else {
-                return Ok(false);
+            let content = match content(place, &file.oid)? {
+                Content::Is(content) => content,
+                Content::Not(why) => return Ok(why),
             };
             let mut copy = tempfile::NamedTempFile::new().map_err(temporary)?;
             copy.write_all(&content).map_err(temporary)?;
@@ -508,7 +527,12 @@ impl History {
             .args(["-p", "-q", "--"])
             .args(files.iter().map(tempfile::NamedTempFile::path))
             .output()?;
-        Ok(output.status.success() && output.stdout == contents[0])
+        let is_contained = output.status.success() && output.stdout == contents[0];
+        Ok(if is_contained {
+            Comparison::Contained
+        } else {
+            Comparison::Different
+        })
     }
 
     /// Looks the files up in the commit itself, so that a proof does not rest on
@@ -560,7 +584,7 @@ impl History {
 }
 
 /// The content of a file that is small enough to compare line by line.
-fn content(place: Place, oid: &Oid) -> Result<Option<Vec<u8>>> {
+fn content(place: Place, oid: &Oid) -> Result<Content> {
     const LARGEST: u64 = 4 * 1024 * 1024;
     // A partial clone may not have it, and it is not fetched.
     let read = |kind: &str| -> Result<Option<Vec<u8>>> {
@@ -570,12 +594,15 @@ fn content(place: Place, oid: &Oid) -> Result<Option<Vec<u8>>> {
             .output()?;
         Ok(output.status.success().then_some(output.stdout))
     };
-    let size = read("-s")?.unwrap_or_default();
+    let Some(size) = read("-s")? else {
+        return Ok(Content::Not(Comparison::Absent));
+    };
     let size = String::from_utf8_lossy(&size).trim().parse::<u64>();
     if !size.is_ok_and(|size| size <= LARGEST) {
-        return Ok(None);
+        return Ok(Content::Not(Comparison::TooLarge));
     }
-    read("blob")
+    let content = read("blob")?;
+    Ok(content.map_or(Content::Not(Comparison::Absent), Content::Is))
 }
 
 fn temporary(source: std::io::Error) -> Error {

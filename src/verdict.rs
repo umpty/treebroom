@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -9,7 +10,7 @@ use crate::examine::{Around, Build, Files, Findings, Halves, Reason, examine};
 use crate::git::{self, Git, Oid};
 use crate::graph::Graph;
 use crate::measure::Sizes;
-use crate::merged::{self, Merge};
+use crate::merged::{self, Comparison, Merge};
 use crate::parallel;
 use crate::processes::Processes;
 use crate::reflog;
@@ -527,12 +528,20 @@ impl Judge<'_> {
                 base,
                 commit,
                 differs,
+                how,
             }) => {
+                let file = quote(OsStr::from_bytes(differs));
                 let reason = format!(
-                    "{} of {} changed the same files, but {} is not the same",
+                    "{} of {} changed the same files, but {}",
                     commit.short(),
                     name(&base.name),
-                    quote(OsStr::new(&*String::from_utf8_lossy(differs)))
+                    match how {
+                        Comparison::Absent => {
+                            format!("the content of {file} is not here to compare")
+                        }
+                        Comparison::TooLarge => format!("{file} is too large to compare"),
+                        _ => format!("{file} is not the same"),
+                    }
                 );
                 let decision = self.clean(reason, used);
                 Ok(match decision.status {

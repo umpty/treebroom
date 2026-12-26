@@ -119,14 +119,40 @@ fn objects_that_git_removes_at_the_same_moment() {
         );
         let mut program = lab.spied("repo", &script);
         let answer = Answer::new(&program.args(["clean", "--yes"]).output().unwrap());
-        assert_eq!(lab.path("work").exists(), !is_removed, "{answer:?}");
-        assert_eq!(answer.code, Some(i32::from(!is_removed)), "{answer:?}");
+        let found = (lab.path("work").exists(), answer.code);
+        assert_eq!(
+            found,
+            (!is_removed, Some(i32::from(!is_removed))),
+            "{answer:#?}"
+        );
+        // A reference to a missing object would stop it.
+        lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
+        let undo = lab.run(&["undo"]);
         if is_removed {
-            lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
-            assert_eq!(lab.run(&["undo"]).code, Some(0));
+            assert_eq!(undo.code, Some(0), "{undo:#?} after {answer:#?}");
+        } else {
+            assert!(
+                undo.err.contains("nothing is kept for undo here"),
+                "{undo:#?} after {answer:#?}"
+            );
+            assert_eq!(lab.git_in("repo", &["for-each-ref", "refs/treebroom"]), "");
         }
         lab.git_in("work", &["log", "-1"]);
     }
+}
+
+#[test]
+fn a_reference_that_cannot_be_made() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let script = format!("case \"$all\" in {HOLDS}) echo no >&2; exit 1 ;; esac");
+    let mut program = lab.spied("repo", &script);
+    let answer = Answer::new(&program.args(["clean", "--yes"]).output().unwrap());
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(lab.path("work").exists() && lab.has_branch("work"));
+    let list = lab.run(&["list"]);
+    assert!(!list.err.contains("stopped halfway"), "{list:?}");
+    assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
 }
 
 #[test]
