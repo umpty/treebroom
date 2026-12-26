@@ -658,7 +658,7 @@ impl Kept {
                 update = update.args([OsStr::new("-m"), step.message]);
             }
             update.args([&*reference, step.new.as_str(), &last]).run()?;
-            last = step.new.as_str().to_owned();
+            step.new.as_str().clone_into(&mut last);
         }
         if last != branch.commit {
             let arguments = [

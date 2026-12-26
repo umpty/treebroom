@@ -37,6 +37,11 @@ impl Space {
         }
     }
 
+    /// What all of it takes, whoever else uses it.
+    fn taken(&self) -> u64 {
+        self.bytes + self.linked.values().map(|(_, _, bytes)| bytes).sum::<u64>()
+    }
+
     /// What comes free when all of it goes. A file that also has a name
     /// elsewhere, as in the store of a package manager, stays.
     pub(crate) fn freed(&self) -> u64 {
@@ -121,6 +126,29 @@ pub(crate) fn walk(root: &Path, sizes: Sizes, skip: &HashSet<PathBuf>) -> Result
         }
     }
     Ok(walk)
+}
+
+/// Whether everything below a directory takes at most this much space. It stops
+/// looking as soon as it is more.
+pub(crate) fn is_at_most(directory: &Path, limit: u64) -> Result<bool> {
+    let mut space = Space::default();
+    let mut waiting = vec![directory.to_owned()];
+    while let Some(path) = waiting.pop() {
+        for entry in fs::read_dir(&path).map_err(Error::file(&path))? {
+            let entry = entry.map_err(Error::file(&path))?;
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            space.add(&metadata);
+            if metadata.is_dir() {
+                waiting.push(entry.path());
+            }
+        }
+        if space.bytes > limit {
+            return Ok(false);
+        }
+    }
+    Ok(space.taken() <= limit)
 }
 
 /// The places below a directory where something is mounted, also a directory of

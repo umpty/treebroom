@@ -131,13 +131,24 @@ fn a_summary_tells_what_ignored_files_hold_back() {
         lab.write(&format!("{name}/dist/app.js"), "x\n");
     }
     lab.write("three/mine.txt", "mine\n");
-    let hint = "0 worktrees and 0 branches may go. Only ignored files keep 2 more worktrees, --disposable names those that may go";
+    let hint = "0 worktrees and 0 branches may go. Only ignored files keep 2 more worktrees, --generated or --disposable lets them go";
     let answer = lab.run(&["list"]);
     assert!(answer.err.contains(hint), "{answer:?}");
-    let answer = lab.run(&["list", "--disposable", "dist"]);
+    for arguments in [
+        &["list", "--disposable", "dist"][..],
+        &["list", "--generated"],
+    ] {
+        let answer = lab.run(arguments);
+        assert!(
+            answer.err.contains("2 worktrees and 2 branches of"),
+            "{answer:?}"
+        );
+    }
+    lab.git_in("repo", &["config", "treebroom.generated", "true"]);
     assert!(
-        answer.err.contains("2 worktrees and 2 branches of"),
-        "{answer:?}"
+        lab.run(&["list"])
+            .err
+            .contains("2 worktrees and 2 branches of")
     );
 }
 
@@ -365,6 +376,33 @@ fn what_happens_while_the_question_is_open() {
         assert_eq!(snapshot(&lab.path("work")), before);
         assert_eq!(lab.git_in("repo", &["for-each-ref"]), refs);
     }
+}
+
+#[test]
+fn a_base_that_is_reset_while_the_question_is_open() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let question = Question::new(&lab);
+    lab.git_in("repo", &["reset", "--quiet", "--hard", "main~1"]);
+    lab.git_in("repo", &["push", "--quiet", "--force", "origin", "main"]);
+    let (code, text) = question.answer("y\n");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("a branch that it was merged into was reset"),
+        "{text}"
+    );
+    assert!(lab.path("work").exists() && lab.has_branch("work"));
+}
+
+#[test]
+fn a_base_that_goes_on_while_the_question_is_open() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let question = Question::new(&lab);
+    lab.write("repo/later.txt", "later\n");
+    lab.commit("repo", "later");
+    assert_eq!(question.answer("y\n").0, Some(0));
+    assert!(!lab.path("work").exists());
 }
 
 #[test]

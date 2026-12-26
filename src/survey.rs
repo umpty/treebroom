@@ -14,6 +14,7 @@ use crate::parallel;
 use crate::processes::Processes;
 use crate::repository::{Choices, Linked, Repository, by_admin, seconds};
 use crate::signal::Signal;
+use crate::text::quote;
 use crate::verdict::{Item, Rules, judge, look};
 
 #[derive(Debug)]
@@ -131,7 +132,11 @@ pub(crate) fn survey(
                 items,
                 kept,
             }),
-            Err(error) => problems.push(error),
+            Err(Error::Stopped) => return Err(Error::Stopped),
+            Err(error) => problems.push(Error::Refused(format!(
+                "{} is not judged: {error}",
+                quote(repository.directory())
+            ))),
         }
     }
     Ok(Survey {
@@ -150,7 +155,7 @@ fn notes(not_entered: &[PathBuf], unknown: Option<String>) -> Vec<String> {
         .map(|path| {
             format!(
                 "{} was not searched, it is another file system",
-                crate::text::quote(path)
+                quote(path)
             )
         })
         .collect();

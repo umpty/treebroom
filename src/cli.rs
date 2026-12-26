@@ -1,17 +1,18 @@
 //! The command line: arguments in, output and exit code out.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt::{Display, Write as _};
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::archive::{self, Kept, Lock, Stage, run_name};
-use crate::clean::{Outcome, Run, is_older, title};
+use crate::clean::{Expiry, Outcome, Run, expiry, is_older, title};
 use crate::discover::discover;
 use crate::error::Error;
 use crate::git;
@@ -55,10 +56,15 @@ Work counts as merged when a base branch contains the commit, or has one commit
 in which every file that the branch changed has the change. A matching name or
 message is no proof. treebroom does not fetch: run git fetch first.
 
+--generated lets go: dist, coverage, .turbo, .nuxt, .angular, .parcel-cache,
+.pytest_cache, .terraform, *.tsbuildinfo, .eslintcache and logs. It is kept for
+undo like everything else.
+
 These settings of git are read, in a repository or for all of them:
   treebroom.base        like --base
   treebroom.keep        like --keep
   treebroom.disposable  like --disposable
+  treebroom.generated   like --generated, true or false
 
 With --json every line is one worktree or branch:
   kind               worktree or branch
@@ -68,10 +74,11 @@ With --json every line is one worktree or branch:
   status             done, forgotten, keep, unsure or broken
   reasons            why, for people
   removes_worktree   whether clean may remove the worktree. A forgotten one goes
-                     only with --forgotten
+                     only with --forgotten, a broken one only with --missing
   removes_branch     whether clean removes the branch
   bytes              space on disk, null with --no-size
-  build_directories  path and bytes of what a build makes again
+  build_directories  path and bytes of what a build makes again, and whether it is
+                     small and therefore kept_for_undo
   last_used          seconds since 1970, or null
 A name that is not UTF-8 also has its exact bytes, as path_hex and so on.
 
@@ -79,16 +86,18 @@ Example:
   treebroom list ~/code";
 
 const CLEAN_HELP: &str = "\
-Removes what list calls done, and the entries of worktrees whose directory is
-gone. A worktree whose branch is merged goes together with the branch. Before
-and after each removal everything is examined once more, and what changed is put
-back.
+Removes what list calls done. A worktree whose branch is merged goes together
+with the branch. Before and after each removal everything is examined once more,
+and what changed is put back.
 
-What was removed is kept in its repository until it was there for --undo-days.
-treebroom undo brings it back with its ignored files and logs. Only directories
-that a build makes again are deleted at once: they are named in the plan.
+What was removed is kept in its repository. treebroom undo brings it back with
+its ignored files and logs. Only directories of more than 16 MiB that a build
+makes again are deleted at once: they are named in the plan. A copy that is older
+than --undo-days is deleted by the first run that finds it so for a day, and is
+named in the plan as well. With 0 it goes at once.
 
-With --json every line is one item as in list, with these fields as well:
+With --json every line is one item as in list, with these fields as well, or an
+old copy as in empty:
   action  would_remove, removed, left or failed
   run     the name of the run, for undo
   freed   bytes that are free now. The rest follows when the undo copy goes
@@ -96,7 +105,7 @@ With --json every line is one item as in list, with these fields as well:
 Examples:
   treebroom clean --dry-run ~/code
   treebroom clean --forgotten --idle 90 ~/code
-  treebroom clean --disposable '*.log' --disposable dist ~/code";
+  treebroom clean --generated --disposable '*.sqlite' ~/code";
 
 const UNDO_HELP: &str = "\
 Without --run the last run is undone. Build directories do not come back.
@@ -189,6 +198,10 @@ struct Clean {
     /// Also remove clean worktrees that nobody used for long. Their branches stay
     #[arg(long)]
     forgotten: bool,
+    /// Also remove what git keeps of worktrees whose directory is not there. Look
+    /// first whether a disk is missing
+    #[arg(long)]
+    missing: bool,
     /// Delete for good what was removed more than this many days ago
     #[arg(long, value_name = "DAYS", default_value_t = 30)]
     undo_days: u64,
@@ -260,6 +273,10 @@ struct Selection {
     /// Files with this name or path that git ignores may go. * is a wildcard
     #[arg(long, value_name = "NAME")]
     disposable: Vec<String>,
+    /// What common tools make again may go when git ignores it, such as dist,
+    /// coverage and logs. See below for all of it
+    #[arg(long)]
+    generated: bool,
     /// Days without use after which clean work counts as forgotten
     #[arg(long, value_name = "DAYS", default_value_t = 30)]
     idle: u64,
@@ -431,6 +448,7 @@ fn look(selection: &Selection, output: &Output, signal: &Signal) -> Result<Surve
             bases: selection.base.clone(),
             keep: selection.keep.clone(),
             disposable: selection.disposable.clone(),
+            generated: selection.generated,
         },
         sizes: if selection.no_size {
             Sizes::Skipped
@@ -550,13 +568,8 @@ fn run_clean(clean: &Clean, signal: &Signal) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::FAILURE);
     }
     signal.check()?;
-    let items = planned.iter().flat_map(|surveyed| &surveyed.items);
-    let processes = Processes::look(&items.filter_map(|item| item.path.as_deref()).collect());
     let name = run_name(seconds(SystemTime::now()));
-    let run = Run {
-        name: &name,
-        processes: &processes,
-    };
+    let run = Run { name: &name };
     let mut done = Done::default();
     for surveyed in &planned {
         match remove_all(&run, surveyed, output, signal, &mut done) {
@@ -592,21 +605,51 @@ fn run_clean(clean: &Clean, signal: &Signal) -> Result<ExitCode, Failure> {
 fn plan(clean: &Clean, survey: Survey) -> Vec<Surveyed> {
     let now = seconds(SystemTime::now());
     let goes = |item: &Item| {
-        item.removal != Removal::Nothing && (item.status != Status::Forgotten || clean.forgotten)
+        item.removal != Removal::Nothing
+            && match item.status {
+                Status::Forgotten => clean.forgotten,
+                Status::Broken => clean.missing,
+                _ => true,
+            }
     };
-    survey
-        .repositories
-        .into_iter()
-        .map(|mut surveyed| {
-            surveyed.items.retain(goes);
-            surveyed.kept.retain(|kept| {
-                kept.record.state == Stage::Deleting
-                    || (kept.record.state == Stage::Kept && is_older(kept, clean.undo_days, now))
-            });
-            surveyed
-        })
-        .filter(|surveyed| !(surveyed.items.is_empty() && surveyed.kept.is_empty()))
-        .collect()
+    let mut planned = Vec::new();
+    for mut surveyed in survey.repositories {
+        if !clean.consent.dry_run {
+            mark_due(&mut surveyed, clean.undo_days, now);
+        }
+        surveyed.items.retain(goes);
+        surveyed
+            .kept
+            .retain(|kept| expiry(kept, clean.undo_days, now) == Expiry::Over);
+        if !(surveyed.items.is_empty() && surveyed.kept.is_empty()) {
+            planned.push(surveyed);
+        }
+    }
+    planned
+}
+
+/// Writes down which copies are due, so that a run after this one deletes them.
+fn mark_due(surveyed: &mut Surveyed, days: u64, now: u64) {
+    let common = &surveyed.repository.common;
+    let changes = |kept: &Kept| match (expiry(kept, days, now), kept.record.due) {
+        (Expiry::Due, due) => due.is_none_or(|due| due > now).then_some(Some(now)),
+        (Expiry::No, Some(_)) => Some(None),
+        _ => None,
+    };
+    if !surveyed.kept.iter().any(|kept| changes(kept).is_some()) {
+        return;
+    }
+    let marked = Lock::take(common).and_then(|_lock| {
+        for kept in &mut surveyed.kept {
+            if let Some(due) = changes(kept) {
+                kept.mark_due(due)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = marked {
+        complain(&error);
+    }
 }
 
 fn show_plan(clean: &Clean, planned: &[Surveyed]) -> Result<(), Failure> {
@@ -627,6 +670,9 @@ fn show_plan(clean: &Clean, planned: &[Surveyed]) -> Result<(), Failure> {
                     item,
                 )?;
             }
+            for kept in &surveyed.kept {
+                show_kept(output, kept, "would_delete", None)?;
+            }
         }
     } else if is_plan_shown {
         // With --json only the lines of JSON belong to the output.
@@ -637,6 +683,10 @@ fn show_plan(clean: &Clean, planned: &[Surveyed]) -> Result<(), Failure> {
         };
         for surveyed in planned.iter().filter(|surveyed| !surveyed.items.is_empty()) {
             text.plan(surveyed)?;
+        }
+        let now = seconds(SystemTime::now());
+        for surveyed in planned {
+            text.expired(&surveyed.kept, now)?;
         }
     }
     Ok(())
@@ -657,6 +707,35 @@ struct Done {
     repositories: Vec<PathBuf>,
 }
 
+/// What programs do, seen again when the last look is some time ago.
+struct Watch<'a> {
+    places: &'a HashSet<&'a Path>,
+    time: Instant,
+    processes: Processes,
+}
+
+impl<'a> Watch<'a> {
+    fn new(places: &'a HashSet<&'a Path>) -> Self {
+        Self {
+            places,
+            time: Instant::now(),
+            processes: if places.is_empty() {
+                Processes::default()
+            } else {
+                Processes::look(places)
+            },
+        }
+    }
+
+    fn now(&mut self) -> &Processes {
+        const BELIEVED: Duration = Duration::from_secs(3);
+        if self.time.elapsed() > BELIEVED && !self.places.is_empty() {
+            *self = Self::new(self.places);
+        }
+        &self.processes
+    }
+}
+
 fn remove_all(
     run: &Run,
     surveyed: &Surveyed,
@@ -674,16 +753,26 @@ fn remove_all(
     };
     let mut went = Went::Well;
     for kept in &surveyed.kept {
-        if let Err(error) = kept.clone().delete() {
-            complain(&error);
-            went = Went::Badly;
+        match kept.clone().delete() {
+            Ok(()) => show_kept(output, kept, "deleted", None)?,
+            Err(error) => {
+                complain(&error);
+                show_kept(output, kept, "failed", Some(&error.to_string()))?;
+                went = Went::Badly;
+            }
         }
     }
+    let paths = surveyed
+        .items
+        .iter()
+        .filter_map(|item| item.path.as_deref());
+    let places: HashSet<&Path> = paths.collect();
+    let mut watch = Watch::new(&places);
     for item in &surveyed.items {
         if signal.check().is_err() {
             break;
         }
-        let (action, freed, reason) = match run.remove(repository, item) {
+        let (action, freed, reason) = match run.remove(repository, item, watch.now()) {
             Ok(Outcome::Removed { freed, kept }) => {
                 done.total.add(item);
                 if done.repositories.last().map(PathBuf::as_path) != Some(repository.directory()) {
@@ -959,7 +1048,8 @@ fn summary(survey: &Survey) -> String {
             .iter()
             .flat_map(|surveyed| &surveyed.items)
     };
-    let total = Total::new(items().filter(|item| item.status != Status::Forgotten));
+    let goes = |item: &&Item| !matches!(item.status, Status::Forgotten | Status::Broken);
+    let total = Total::new(items().filter(goes));
     let mut text = format!(
         "{}, {} may go",
         count(survey.repositories.len() as u64, "repository"),
@@ -971,11 +1061,17 @@ fn summary(survey: &Survey) -> String {
     if forgotten > 0 {
         _ = write!(text, ", {} forgotten", count(forgotten, "worktree"));
     }
+    let missing =
+        items().filter(|item| item.status == Status::Broken && item.removal != Removal::Nothing);
+    let missing = missing.count() as u64;
+    if missing > 0 {
+        _ = write!(text, ", {} without a directory", count(missing, "worktree"));
+    }
     let ignored = items().filter(|item| item.has_only_ignored).count() as u64;
     if ignored > 0 {
         _ = write!(
             text,
-            ". Only ignored files keep {}, --disposable names those that may go",
+            ". Only ignored files keep {}, --generated or --disposable lets them go",
             count(ignored, "more worktree")
         );
     }

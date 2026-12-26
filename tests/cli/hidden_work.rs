@@ -109,6 +109,48 @@ fn a_file_put_into_a_build_directory() {
 }
 
 #[test]
+fn a_folder_that_a_build_did_not_make() {
+    let lab = merged();
+    lab.write("repo/build.gradle", "x\n");
+    lab.write("repo/.gitignore", "build/\n");
+    lab.commit("repo", "gradle");
+    lab.fresh_worktree("app");
+    lab.write("app/x.txt", "x\n");
+    lab.commit("app", "x");
+    lab.git_in("repo", &["merge", "--quiet", "--no-ff", "--no-edit", "app"]);
+    lab.write("app/build/libs/app.jar", "jar\n");
+    lab.verdict("app").is_done();
+    lab.write("app/build/keystore/release.jks", "key\n");
+    lab.verdict("app")
+        .stays_because("only here: build/keystore/release.jks");
+}
+
+#[test]
+fn what_a_filter_keeps_out_of_git() {
+    let lab = Lab::new();
+    lab.git_in(
+        "repo",
+        &["config", "filter.strip.clean", "grep -v '^output'"],
+    );
+    lab.git_in("repo", &["config", "filter.strip.smudge", "cat"]);
+    lab.write("repo/.gitattributes", "*.nb filter=strip\n");
+    lab.commit("repo", "attributes");
+    lab.fresh_worktree("work");
+    lab.write("work/a.nb", "code\n");
+    lab.commit("work", "notebook");
+    lab.git_in("work", &["push", "--quiet", "origin", "work"]);
+    lab.squash("work");
+    lab.verdict("work").is_done();
+    lab.write("work/a.nb", "code\noutput of a long night\n");
+    lab.git_in("work", &["add", "a.nb"]);
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+    stays(
+        &lab,
+        "1 file with content that a filter keeps out of git: a.nb",
+    );
+}
+
+#[test]
 fn a_directory_that_only_has_the_name_of_a_build_directory() {
     let lab = merged();
     fs::remove_file(lab.path("work/package.json")).unwrap();
@@ -209,6 +251,21 @@ fn a_reference_of_its_own() {
     lab.git_in("work", &["update-ref", "refs/worktree/mine", "HEAD"]);
     lab.git_in("work", &["reset", "--quiet", "--hard", "HEAD~1"]);
     stays(&lab, "is in no branch, and only this worktree leads to it");
+}
+
+#[test]
+fn a_tag_that_only_the_worktree_has() {
+    let lab = merged();
+    lab.git_in(
+        "work",
+        &["tag", "--annotate", "--message", "words of mine", "mine"],
+    );
+    lab.git_in(
+        "work",
+        &["update-ref", "refs/worktree/mine", "refs/tags/mine"],
+    );
+    lab.git_in("work", &["tag", "--delete", "mine"]);
+    stays(&lab, "references that only it has: refs/worktree/mine");
 }
 
 #[test]
@@ -362,6 +419,18 @@ fn files_in_a_submodule() {
     lab.git_in("work/lib", &["update-index", "--skip-worktree", "lib.txt"]);
     lab.write("work/lib/lib.txt", "changed\n");
     stays(&lab, "told to skip: lib/lib.txt");
+}
+
+#[test]
+fn a_worktree_of_a_submodule() {
+    let lab = with_submodule();
+    lab.git_in(
+        "work/lib",
+        &["worktree", "add", "--quiet", "--detach", "../../libtree"],
+    );
+    lab.write("libtree/lib.txt", "unsaved\n");
+    stays(&lab, "submodule lib: has a worktree of its own");
+    lab.git_in("libtree", &["status"]);
 }
 
 #[test]

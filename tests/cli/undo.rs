@@ -102,7 +102,7 @@ fn a_branch_without_a_worktree() {
 fn only_what_a_build_makes_again_is_deleted_at_once() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
-    lab.write("work/node_modules/a/index.js", vec![b'x'; 300_000]);
+    lab.write("work/node_modules/a/index.js", vec![b'x'; 17 << 20]);
     fs::set_permissions(
         lab.path("work/node_modules/a"),
         fs::Permissions::from_mode(0o500),
@@ -116,10 +116,12 @@ fn only_what_a_build_makes_again_is_deleted_at_once() {
     let answer = lab.run(&["clean", "--yes", "--json"]);
     let line = &answer.lines()[0];
     assert_eq!(line["action"], "removed");
-    assert!(line["freed"].as_u64().unwrap() >= 300_000, "{line}");
+    assert!(line["freed"].as_u64().unwrap() >= 17 << 20, "{line}");
     let answer = lab.run(&["undo"]);
     assert!(
-        answer.err.contains("not kept, build again: node_modules"),
+        answer
+            .err
+            .contains("not kept, build again in ../work [work]: node_modules"),
         "{answer:?}"
     );
     assert!(!lab.path("work/node_modules").exists());
@@ -294,66 +296,296 @@ fn a_worktree_on_another_file_system() {
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
 }
 
+/// Looks for the part of what is kept for undo with this end of its name.
+fn kept(lab: &Lab, kind: &str) -> std::path::PathBuf {
+    let entries = fs::read_dir(lab.path("repo/.git/treebroom")).unwrap();
+    let mut paths = entries.map(|entry| entry.unwrap().path());
+    paths
+        .find(|path| path.extension().is_some_and(|end| end == kind))
+        .unwrap()
+}
+
 #[test]
 fn a_run_that_was_killed_at_any_step() {
     // The states between two steps, made by undoing the later ones by hand.
     for step in 0..4 {
         let lab = furnished();
+        lab.git_in("work", &["checkout", "--quiet", "--detach"]);
+        lab.git_in("work", &["checkout", "--quiet", "work"]);
         let files = snapshot(&lab.path("work"));
+        let admin = snapshot(&lab.path("repo/.git/worktrees/work"));
         lab.run(&CLEAN);
-        let folder = lab.path("repo/.git/treebroom");
-        let find = |kind: &str| {
-            let entries = fs::read_dir(&folder)
-                .unwrap()
-                .map(|entry| entry.unwrap().path());
-            entries
-                .into_iter()
-                .find(|path| path.extension().is_some_and(|end| end == kind))
-                .unwrap()
-        };
-        let record = find("json");
+        let record = kept(&lab, "json");
         let content = fs::read_to_string(&record).unwrap();
         fs::write(&record, content.replace("\"kept\"", "\"removing\"")).unwrap();
-        let commit = lab.git_in(
-            "repo",
-            &["for-each-ref", "--format=%(objectname)", "refs/treebroom"],
-        );
-        let tip = lab.git_in(
-            "repo",
-            &["log", "-1", "--format=%H", "--author=^t ", &commit],
-        );
-        assert_ne!(tip, "");
         if step < 3 {
             let head = content.split("\"commit\":\"").nth(1).unwrap()[..40].to_owned();
             lab.git_in("repo", &["branch", "work", &head]);
         }
         if step < 2 {
-            fs::create_dir_all(lab.path("repo/.git/worktrees")).unwrap();
-            fs::rename(find("admin"), lab.path("repo/.git/worktrees/work")).unwrap();
+            fs::rename(kept(&lab, "files"), lab.path("work")).unwrap();
         }
         if step < 1 {
-            fs::rename(find("files"), lab.path("work")).unwrap();
+            fs::create_dir_all(lab.path("repo/.git/worktrees")).unwrap();
+            fs::rename(kept(&lab, "admin"), lab.path("repo/.git/worktrees/work")).unwrap();
         }
+        // What git does to a repository on its own, only at once.
+        lab.git_in("repo", &["worktree", "prune", "--expire", "now"]);
+        lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
         let answer = lab.run(&["list"]);
-        assert!(
-            answer.err.contains("a run was stopped halfway, bring back"),
-            "{answer:?}"
-        );
+        let hint = "a run was stopped halfway, bring back";
+        assert!(answer.err.contains(hint), "{answer:?}");
         let command = answer
             .err
             .lines()
             .find_map(|line| line.split_once("with: "))
             .unwrap()
-            .1
-            .to_owned();
+            .1;
         assert_eq!(lab.run(&["empty", "--yes"]).code, Some(1));
         let words: Vec<&str> = command.split(' ').collect();
         let answer = lab.run(&words[1..]);
         assert_eq!(answer.code, Some(0), "step {step}: {answer:?}");
         assert_eq!(snapshot(&lab.path("work")), files);
+        assert_eq!(snapshot(&lab.path("repo/.git/worktrees/work")), admin);
         assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
         assert_eq!(lab.git_in("repo", &["for-each-ref", "refs/treebroom"]), "");
     }
+}
+
+#[test]
+fn entries_that_are_no_worktree_are_in_nobodys_way() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let add_strays = || {
+        lab.write("repo/.git/worktrees/.DS_Store", "x");
+        lab.write("repo/.git/worktrees/other/logs/HEAD", "x");
+        fs::create_dir_all(lab.path("repo/.git/worktrees/work/logs")).unwrap();
+    };
+    add_strays();
+    assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+    assert!(!lab.path("work").exists());
+    add_strays();
+    let answer = lab.run(&["undo"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+    assert!(lab.path("repo/.git/worktrees/work/gitdir").exists());
+}
+
+#[test]
+fn a_bad_record_hides_no_good_one() {
+    let lab = Lab::new();
+    lab.squashed_worktree("one");
+    lab.squashed_worktree("two");
+    lab.run(&["clean", "--yes"]);
+    let folder = lab.path("repo/.git/treebroom");
+    let run = kept(&lab, "json").file_name().unwrap().to_str().unwrap()[..15].to_owned();
+    let bad = folder.join("20200101-000000.1.json");
+    // Another version may have another form.
+    fs::write(&bad, "{\"version\":2,\"time\":\"later\"}").unwrap();
+    lab.squashed_worktree("three");
+    lab.verdict("three")
+        .stays_because("a record of an earlier run cannot be read");
+    let answer = lab.run(&["clean", "--yes", "--undo-days", "0"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(
+        answer
+            .err
+            .contains("written by another version of treebroom"),
+        "{answer:?}"
+    );
+    assert!(lab.path("three").exists());
+    let answer = lab.run(&["undo", "--run", &run]);
+    assert!(
+        lab.path("one").exists() && lab.path("two").exists(),
+        "{answer:?}"
+    );
+    assert_eq!(answer.code, Some(1));
+    assert!(bad.exists());
+}
+
+#[test]
+fn a_reference_of_its_own_comes_back() {
+    let lab = Lab::new();
+    lab.worktree("work");
+    let old = lab.git_in("work", &["rev-parse", "HEAD"]);
+    lab.git_in("work", &["update-ref", "refs/worktree/mine", "HEAD"]);
+    lab.git_in(
+        "work",
+        &["commit", "--quiet", "--amend", "--message", "other words"],
+    );
+    lab.git_in("work", &["push", "--quiet", "--force"]);
+    lab.squash("work");
+    lab.git_in(
+        "work",
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    fs::remove_file(lab.path("repo/.git/worktrees/work/ORIG_HEAD")).ok();
+    lab.git_in("repo", &["fetch", "--quiet", "--prune"]);
+    let answer = lab.run(&["clean", "--yes"]);
+    assert!(!lab.path("work").exists(), "{answer:?}");
+    lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    assert_eq!(
+        lab.git_in("work", &["rev-parse", "refs/worktree/mine^{commit}"]),
+        old
+    );
+    lab.git_in("work", &["log", "-1", "refs/worktree/mine"]);
+}
+
+#[test]
+fn the_log_of_a_branch_and_its_commits() {
+    for form in ["files", "reftable"] {
+        let lab = Lab::empty();
+        let format = format!("--ref-format={form}");
+        let mut git = lab.command("git", &lab.root);
+        if !git
+            .args(["init", "--quiet", &format, "repo"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            // This git is older than the option.
+            lab.git(&lab.root, &["init", "--quiet", "repo"]);
+        }
+        lab.write("repo/app.txt", "x\n");
+        lab.commit("repo", "start");
+        lab.git_in("repo", &["checkout", "--quiet", "-b", "side"]);
+        lab.write("repo/draft.txt", "draft\n");
+        lab.commit("repo", "draft");
+        let draft = lab.git_in("repo", &["rev-parse", "HEAD"]);
+        lab.write("repo/draft.txt", "good\n");
+        lab.git_in(
+            "repo",
+            &[
+                "commit",
+                "--quiet",
+                "--all",
+                "--amend",
+                "--message",
+                "it's good",
+            ],
+        );
+        lab.git_in("repo", &["checkout", "--quiet", "main"]);
+        lab.git_in(
+            "repo",
+            &["merge", "--quiet", "--no-ff", "--no-edit", "side"],
+        );
+        let show = [
+            "log",
+            "-g",
+            "--date=raw",
+            "--format=%H %gn %ge %gd %gs",
+            "side",
+            "--",
+        ];
+        let log = lab.git_in("repo", &show);
+        assert_eq!(log.lines().count(), 3);
+        assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+        assert!(!lab.has_branch("side"));
+        lab.git_in(
+            "repo",
+            &[
+                "reflog",
+                "expire",
+                "--expire=now",
+                "--expire-unreachable=now",
+                "--all",
+            ],
+        );
+        lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
+        let answer = lab.run(&["undo"]);
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        assert!(lab.git_in("repo", &show).ends_with(&log), "{form}: {log}");
+        assert_eq!(
+            lab.git_in("repo", &["show", &format!("{draft}:draft.txt")]),
+            "draft"
+        );
+        assert_eq!(
+            lab.git_in("repo", &["branch", "--format=%(refname:short)"]),
+            "main\nside"
+        );
+    }
+}
+
+#[test]
+fn a_setting_without_a_value() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let config = lab.read("repo/.git/config");
+    let config = config.replace("[branch \"work\"]\n", "[branch \"work\"]\n\trebase\n");
+    lab.write("repo/.git/config", config);
+    let get = ["config", "--type=bool", "branch.work.rebase"];
+    assert_eq!(lab.git_in("repo", &get), "true");
+    lab.run(&["clean", "--yes"]);
+    lab.run(&["undo"]);
+    assert_eq!(lab.git_in("repo", &get), "true");
+}
+
+/// Changes a number in the only record.
+fn set_time(lab: &Lab, field: &str, time: u64) {
+    let path = kept(lab, "json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    record[field] = time.into();
+    fs::write(path, record.to_string()).unwrap();
+}
+
+#[test]
+fn an_old_copy_goes_only_when_two_runs_find_it_old() {
+    const DAY: u64 = 86_400;
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    set_time(&lab, "time", now - 40 * DAY);
+    let left = |lab: &Lab| lab.run(&["undo", "--list"]).out.lines().count();
+    // The first one could have a wrong clock.
+    for _ in 0..2 {
+        let answer = lab.run(&["clean", "--yes"]);
+        assert_eq!((left(&lab), answer.out.as_str()), (1, ""), "{answer:?}");
+    }
+    // The clock was ahead when it was found, and is right again.
+    set_time(&lab, "due", now + 100 * DAY);
+    lab.run(&["clean", "--yes"]);
+    assert_eq!(left(&lab), 1);
+    set_time(&lab, "due", now - 2 * DAY);
+    let answer = lab.run(&["clean", "--dry-run"]);
+    let line = "deleted for good: ../work [work], removed 40 days ago";
+    assert!(answer.out.contains(line), "{answer:?}");
+    let lines = lab.run(&["clean", "--dry-run", "--json"]).lines();
+    assert_eq!(
+        (&lines[0]["action"], &lines[0]["branch"]),
+        (&"would_delete".into(), &"work".into())
+    );
+    let answer = lab.run(&["clean", "--yes"]);
+    assert_eq!(
+        (left(&lab), answer.out.as_str()),
+        (0, "deleted ../work [work]\n"),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_small_build_directory_comes_back() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.write("work/node_modules/a/patched.js", "mine\n");
+    let plan = lab.run(&["clean", "--dry-run"]);
+    assert!(!plan.out.contains("deleted at once"), "{plan:?}");
+    assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+    assert!(!lab.path("work").exists());
+    lab.run(&["undo"]);
+    assert_eq!(lab.read("work/node_modules/a/patched.js"), "mine\n");
 }
 
 #[test]
@@ -544,4 +776,37 @@ fn two_runs_at_once_do_not_mix() {
             .contains("another treebroom is at work")
     );
     assert!(lab.path("work").exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copy_on_a_disk_that_is_missing() {
+    let lab = Lab::new();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let disk = other.path().join("disk");
+    fs::create_dir(&disk).unwrap();
+    let path = disk.join("work");
+    let name = path.to_str().unwrap();
+    lab.git_in(
+        "repo",
+        &["worktree", "add", "--quiet", "-b", "work", name, "main"],
+    );
+    fs::write(path.join("x.txt"), "x\n").unwrap();
+    lab.git(&path, &["add", "x.txt"]);
+    lab.git(&path, &["commit", "--quiet", "--message", "x"]);
+    lab.git_in(
+        "repo",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
+    );
+    assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+    fs::rename(&disk, other.path().join("away")).unwrap();
+    let answer = lab.run(&["empty", "--yes"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(
+        answer.err.contains("is not there, its disk may be missing"),
+        "{answer:?}"
+    );
+    fs::rename(other.path().join("away"), &disk).unwrap();
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    assert!(path.join("x.txt").exists());
 }

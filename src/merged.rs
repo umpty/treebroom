@@ -31,12 +31,19 @@ pub(crate) enum Merge {
     SameContent {
         base: Base,
         commit: Oid,
+        /// Whether the base still has it like that.
+        is_current: bool,
     },
     /// This commit of the base changes the same files, with another content.
     Resembles {
         base: Base,
         commit: Oid,
         differs: Vec<u8>,
+    },
+    /// Something that is needed to compare is missing, as in a partial clone.
+    Unknown {
+        base: Base,
+        why: String,
     },
     /// The commits undo each other, so there is no content to compare.
     Nothing,
@@ -50,7 +57,7 @@ impl Merge {
             Self::SameContent { .. } => 3,
             Self::Resembles { .. } => 2,
             Self::No => 1,
-            Self::Nothing => 0,
+            Self::Unknown { .. } | Self::Nothing => 0,
         }
     }
 }
@@ -82,7 +89,7 @@ pub(crate) fn find(place: Place, bases: &[Base], tips: &[Oid]) -> Result<HashMap
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        for (tip, answer) in open.iter().zip(find_in(place, base, &open)?) {
+        for (tip, answer) in open.iter().zip(find_each(place, base, &open)) {
             if answers
                 .get(tip)
                 .is_none_or(|known| known.rank() < answer.rank())
@@ -108,6 +115,24 @@ fn independent<'a>(place: Place, bases: &'a [Base]) -> Result<Vec<&'a Base>> {
         .filter_map(Oid::parse)
         .filter_map(first)
         .collect())
+}
+
+/// Looks for all of them at once. When that fails, one of them may be to blame
+/// for it, and the others still get an answer.
+fn find_each(place: Place, base: &Base, tips: &[Oid]) -> Vec<Merge> {
+    if let Ok(found) = find_in(place, base, tips) {
+        return found;
+    }
+    parallel::map(tips, |tip| {
+        let found = find_in(place, base, std::slice::from_ref(tip));
+        found.map_or_else(
+            |error| Merge::Unknown {
+                base: base.clone(),
+                why: error.to_string(),
+            },
+            |mut found| found.pop().unwrap_or(Merge::No),
+        )
+    })
 }
 
 fn find_in(place: Place, base: &Base, tips: &[Oid]) -> Result<Vec<Merge>> {
@@ -415,6 +440,7 @@ impl History {
                     return Ok(Merge::SameContent {
                         base: base.clone(),
                         commit: commit.clone(),
+                        is_current: self.is_unchanged_since(*index, work),
                     });
                 }
                 None => {}
@@ -427,6 +453,17 @@ impl History {
                 differs,
             }),
         )
+    }
+
+    /// Whether the files of the work are the same at the end of the history as in
+    /// the commit with this number.
+    fn is_unchanged_since(&self, index: usize, work: &Work) -> bool {
+        let mut steps = work.changes.keys().filter_map(|path| self.files.get(path));
+        steps.all(|steps| {
+            let state = |step: Option<&(usize, Option<File>)>| step.map(|(_, file)| file.clone());
+            let then = steps.iter().rfind(|(step, _)| *step <= index);
+            state(then) == state(steps.last())
+        })
     }
 
     /// The state of a file before the commit with this number.
@@ -525,12 +562,20 @@ impl History {
 /// The content of a file that is small enough to compare line by line.
 fn content(place: Place, oid: &Oid) -> Result<Option<Vec<u8>>> {
     const LARGEST: u64 = 4 * 1024 * 1024;
-    let size = Git::new(place, "cat-file").args(["-s"]).args([oid]).run()?;
+    // A partial clone may not have it, and it is not fetched.
+    let read = |kind: &str| -> Result<Option<Vec<u8>>> {
+        let output = Git::new(place, "cat-file")
+            .args([kind])
+            .args([oid])
+            .output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    };
+    let size = read("-s")?.unwrap_or_default();
     let size = String::from_utf8_lossy(&size).trim().parse::<u64>();
     if !size.is_ok_and(|size| size <= LARGEST) {
         return Ok(None);
     }
-    git::run(place, "cat-file", [OsStr::new("blob"), oid.as_ref()]).map(Some)
+    read("blob")
 }
 
 fn temporary(source: std::io::Error) -> Error {

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree, is_being_collected};
+use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree, Stage, is_being_collected};
 use crate::error::{Error, Result};
 use crate::examine::{Findings, Halves};
 use crate::git;
@@ -30,19 +30,23 @@ pub(crate) enum Outcome {
 #[derive(Debug)]
 pub(crate) struct Run<'a> {
     pub(crate) name: &'a str,
-    pub(crate) processes: &'a Processes,
 }
 
 impl Run<'_> {
     /// Removes an item. Whatever goes wrong puts it back.
-    pub(crate) fn remove(&self, repository: &Repository, item: &Item) -> Result<Outcome> {
+    pub(crate) fn remove(
+        &self,
+        repository: &Repository,
+        item: &Item,
+        processes: &Processes,
+    ) -> Result<Outcome> {
         let worktree = item.admin.as_ref().and_then(|admin| {
             repository
                 .worktrees
                 .iter()
                 .find(|worktree| worktree.admin == *admin)
         });
-        if let Some(reason) = self.what_changed(repository, item, worktree)? {
+        if let Some(reason) = what_changed(repository, item, worktree, processes)? {
             return Ok(Outcome::Left(reason));
         }
         let mut commits = item.findings.visited.clone();
@@ -64,7 +68,8 @@ impl Run<'_> {
         };
         let has_files =
             worktree.is_some_and(|worktree| worktree.state == crate::repository::State::Present);
-        let builds: u64 = item.builds.iter().map(|build| build.bytes).sum();
+        let large = || item.builds.iter().filter(|build| !build.is_small);
+        let builds: u64 = large().map(|build| build.bytes).sum();
         let bytes = item.findings.bytes.saturating_sub(builds);
         let mut kept = Kept::begin(Plan {
             common: &repository.common,
@@ -97,8 +102,7 @@ impl Run<'_> {
                 });
             }
         }
-        let builds_paths: Vec<PathBuf> =
-            item.builds.iter().map(|build| build.path.clone()).collect();
+        let builds_paths: Vec<PathBuf> = large().map(|build| build.path.clone()).collect();
         kept.finish(&builds_paths, bytes).map_err(|error| {
             Error::Refused(format!("is removed, but not all of it is deleted: {error}"))
         })?;
@@ -107,43 +111,48 @@ impl Run<'_> {
             kept: bytes,
         })
     }
+}
 
-    /// Looks once more, because the question may have been open for hours.
-    fn what_changed(
-        &self,
-        repository: &Repository,
-        item: &Item,
-        worktree: Option<&Linked>,
-    ) -> Result<Option<String>> {
-        if is_being_collected(&repository.common) {
-            return Ok(Some("git is cleaning up the repository now".to_owned()));
-        }
-        if let Some(name) = item.branch.as_ref().filter(|_| removes_branch(item)) {
-            let own = worktree.map(|worktree| worktree.admin.as_path());
-            if checked_out(&repository.common, own)?.contains(name) {
-                return Ok(Some(
-                    "its branch is checked out elsewhere by now".to_owned(),
-                ));
-            }
-        }
-        if let (Some(name), Some(commit)) = (&item.branch, &item.commit)
-            && git::branch_commit(&repository.common, name)?.as_ref() != Some(commit)
-        {
-            let reason = "changed meanwhile: its commit is another one";
-            return Ok(Some(reason.to_owned()));
-        }
-        let Some(worktree) = worktree else {
-            return Ok(None);
-        };
-        if worktree.admin.join("locked").exists() {
-            return Ok(Some("locked by now".to_owned()));
-        }
-        if let Some(user) = self.processes.using(&worktree.path) {
-            return Ok(Some(format!("in use by {user} by now")));
-        }
-        let now = look(repository, worktree, &worktree.halves(), Sizes::Skipped);
-        Ok(difference(&item.findings, &now))
+/// Looks once more, because the question may have been open for hours.
+fn what_changed(
+    repository: &Repository,
+    item: &Item,
+    worktree: Option<&Linked>,
+    processes: &Processes,
+) -> Result<Option<String>> {
+    if is_being_collected(&repository.common) {
+        return Ok(Some("git is cleaning up the repository now".to_owned()));
     }
+    if let Some(name) = item.branch.as_ref().filter(|_| removes_branch(item)) {
+        let own = worktree.map(|worktree| worktree.admin.as_path());
+        if checked_out(&repository.common, own)?.contains(name) {
+            return Ok(Some(
+                "its branch is checked out elsewhere by now".to_owned(),
+            ));
+        }
+    }
+    if let (Some(name), Some(commit)) = (&item.branch, &item.commit)
+        && git::branch_commit(&repository.common, name)?.as_ref() != Some(commit)
+    {
+        let reason = "changed meanwhile: its commit is another one";
+        return Ok(Some(reason.to_owned()));
+    }
+    if !repository.bases_stand()? {
+        return Ok(Some(
+            "a branch that it was merged into was reset meanwhile".to_owned(),
+        ));
+    }
+    let Some(worktree) = worktree else {
+        return Ok(None);
+    };
+    if worktree.admin.join("locked").exists() {
+        return Ok(Some("locked by now".to_owned()));
+    }
+    if let Some(user) = processes.using(&worktree.path) {
+        return Ok(Some(format!("in use by {user} by now")));
+    }
+    let now = look(repository, worktree, &worktree.halves(), Sizes::Skipped);
+    Ok(difference(&item.findings, &now))
 }
 
 fn removes_branch(item: &Item) -> bool {
@@ -201,10 +210,35 @@ fn difference(before: &Findings, now: &Findings) -> Option<String> {
     Some(format!("changed meanwhile: {} is new", quote(new)))
 }
 
+const DAY: u64 = 86_400;
+
 /// Whether something was kept for longer than this many days.
 pub(crate) fn is_older(kept: &Kept, days: u64, now: u64) -> bool {
-    const DAY: u64 = 86_400;
     now.saturating_sub(kept.record.time) >= days.saturating_mul(DAY)
+}
+
+/// Whether the time of a copy is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expiry {
+    No,
+    /// It is, as far as this clock tells. A clock can be wrong, so a run a day
+    /// later has to find the same.
+    Due,
+    Over,
+}
+
+pub(crate) fn expiry(kept: &Kept, days: u64, now: u64) -> Expiry {
+    let record = &kept.record;
+    if record.state == Stage::Deleting || (record.state == Stage::Kept && days == 0) {
+        return Expiry::Over;
+    }
+    if record.state != Stage::Kept || !is_older(kept, days, now) {
+        return Expiry::No;
+    }
+    match record.due {
+        Some(due) if now >= due.saturating_add(DAY) => Expiry::Over,
+        _ => Expiry::Due,
+    }
 }
 
 /// The name of an item that is kept, for people.

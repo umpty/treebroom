@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -252,6 +253,28 @@ impl Lab {
 
     pub(crate) fn program(&self, directory: &str) -> Command {
         self.command(env!("CARGO_BIN_EXE_treebroom"), &self.path(directory))
+    }
+
+    /// The program with a git that runs a script before every command. The words
+    /// of the command are in `$all`, and the real git is `$real`.
+    pub(crate) fn spied(&self, directory: &str, script: &str) -> Command {
+        let folder = self.path("spy");
+        let real = self.git(&self.root, &["--exec-path"]);
+        let content = format!(
+            "#!/bin/sh\nreal='{real}/git'\nroot='{}'\n\
+             if [ \"$1\" = --exec-path ]; then echo '{}'; exit; fi\n\
+             all=\" $* \"\nonce() {{ [ ! -e \"$root/$1\" ] && touch \"$root/$1\"; }}\n{script}\n\
+             exec \"$real\" \"$@\"\n",
+            self.root.display(),
+            folder.display()
+        );
+        self.write("spy/git", content);
+        let git = folder.join("git");
+        fs::set_permissions(git, PermissionsExt::from_mode(0o755)).expect("it is there");
+        let path = std::env::var("PATH").expect("a PATH");
+        let mut program = self.program(directory);
+        program.env("PATH", format!("{}:{path}", folder.display()));
+        program
     }
 
     /// Everything that `list` says, whatever its exit code.
