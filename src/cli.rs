@@ -618,6 +618,10 @@ fn plan(clean: &Clean, survey: Survey) -> Vec<Surveyed> {
             mark_due(&mut surveyed, clean.undo_days, now);
         }
         surveyed.items.retain(goes);
+        if surveyed.repository.has_unreadable_records {
+            // Nobody knows what else a run belongs to.
+            surveyed.kept.clear();
+        }
         surveyed
             .kept
             .retain(|kept| expiry(kept, clean.undo_days, now) == Expiry::Over);

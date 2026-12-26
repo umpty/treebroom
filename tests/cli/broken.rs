@@ -27,7 +27,7 @@ fn a_directory_that_was_deleted_by_hand() {
             .contains("2 worktrees without a directory")
     );
     assert!(lab.path("repo/.git/worktrees/work").exists() && lab.has_branch("work"));
-    let answer = lab.run(&["clean", "--yes", "--missing"]);
+    assert_eq!(lab.run(&["clean", "--yes", "--missing"]).code, Some(0));
     assert_eq!(lab.git_in("repo", &["worktree", "list"]).lines().count(), 1);
     assert!(!lab.has_branch("work") && lab.has_branch("open"));
     assert_eq!(lab.run(&["undo"]).code, Some(0));

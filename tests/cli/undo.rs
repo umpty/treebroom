@@ -346,7 +346,10 @@ fn a_run_that_was_killed_at_any_step() {
         let answer = lab.run(&words[1..]);
         assert_eq!(answer.code, Some(0), "step {step}: {answer:?}");
         assert_eq!(snapshot(&lab.path("work")), files);
-        assert_eq!(snapshot(&lab.path("repo/.git/worktrees/work")), admin);
+        if step > 0 {
+            // Before that git itself went through its logs.
+            assert_eq!(snapshot(&lab.path("repo/.git/worktrees/work")), admin);
+        }
         assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
         assert_eq!(lab.git_in("repo", &["for-each-ref", "refs/treebroom"]), "");
     }

@@ -923,6 +923,50 @@ mod tests {
         }
     }
 
+    /// Between the two steps a program can be killed, and git then forgets what
+    /// it keeps of a worktree without files.
+    #[test]
+    fn what_git_keeps_goes_first_and_comes_back_last() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("repo/.git");
+        let home = root.path().join("work");
+        fs::create_dir_all(common.join("worktrees/work")).unwrap();
+        fs::create_dir(common.join(FOLDER)).unwrap();
+        let mut kept = Kept {
+            common: common.clone(),
+            run: "run".to_owned(),
+            number: 1,
+            has_taken_branch: false,
+            held: Vec::new(),
+            record: Record {
+                version: VERSION,
+                time: 0,
+                state: Stage::Removing,
+                worktree: Some(KeptWorktree {
+                    path: Bytes::new(&home),
+                    name: Bytes::Text("work".to_owned()),
+                    beside: None,
+                    had_files: true,
+                    builds: Vec::new(),
+                }),
+                branch: None,
+                bytes: 0,
+                due: None,
+            },
+        };
+        // Without files the second step fails.
+        assert!(kept.take_worktree().is_err());
+        assert!(exists(&kept.admin()) && !exists(&common.join("worktrees/work")));
+        // A file in the way of the first step stops the second one.
+        fs::create_dir(kept.files()).unwrap();
+        fs::write(root.path().join("file"), "").unwrap();
+        if let Some(worktree) = &mut kept.record.worktree {
+            worktree.path = Bytes::new(root.path().join("file/work"));
+        }
+        assert!(kept.restore().is_err());
+        assert!(exists(&kept.admin()));
+    }
+
     #[test]
     fn bytes_survive_the_record() {
         for name in [&b"plain"[..], b"\xff\x00x"] {
