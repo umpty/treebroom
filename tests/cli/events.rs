@@ -42,6 +42,26 @@ fn a_program_that_starts_during_the_run() {
 }
 
 #[test]
+fn a_program_that_starts_while_one_repository_takes_long() {
+    let lab = Lab::new();
+    lab.squashed_worktree("one");
+    lab.squashed_worktree("two");
+    let script = format!(
+        "case \"$all\" in {HOLDS}) once mark && {{ (cd \"$root/two\" && \\
+         nohup sleep 300 > /dev/null 2>&1 & echo $! > \"$root/id\"); sleep 4; }} ;; esac"
+    );
+    let output = lab.spied("repo", &script).args(["clean", "--yes"]).output();
+    let answer = Answer::new(&output.unwrap());
+    let id = lab.read("id");
+    Command::new("kill")
+        .args(["-9", id.trim()])
+        .status()
+        .unwrap();
+    assert!(!lab.path("one").exists(), "{answer:?}");
+    assert!(lab.path("two").exists(), "{answer:?}");
+}
+
+#[test]
 fn a_file_that_appears_between_the_last_look_and_the_removal() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
