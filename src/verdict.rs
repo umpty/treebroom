@@ -13,7 +13,7 @@ use crate::merged::{self, Merge};
 use crate::parallel;
 use crate::processes::Processes;
 use crate::reflog;
-use crate::repository::{Branch, Head, Linked, Repository, State, Upstream};
+use crate::repository::{Branch, Head, Linked, Repository, State, Upstream, is_writable};
 use crate::text::{age, count, quote};
 
 const DAY: u64 = 86_400;
@@ -363,6 +363,13 @@ impl Judge<'_> {
         if let Some(user) = self.processes.using(&worktree.path) {
             obstacles.push(format!("in use by {user}"));
         }
+        // It is renamed, which changes both directories.
+        let around = worktree.path.parent().unwrap_or(&worktree.path);
+        if worktree.state == State::Present && !(is_writable(around) && is_writable(&worktree.path))
+        {
+            obstacles.push("its directory or the one around it is write protected".to_owned());
+        }
+        obstacles.extend(self.protection());
         obstacles.extend(findings.reasons.iter().map(ToString::to_string));
         let left = findings
             .left_behind
@@ -378,6 +385,12 @@ impl Judge<'_> {
             obstacles.push("a stash was made in it".to_owned());
         }
         obstacles
+    }
+
+    /// Why nothing at all can be removed from the repository.
+    fn protection(&self) -> Option<String> {
+        let reason = "its repository is write protected";
+        (!is_writable(&self.repository.common)).then(|| reason.to_owned())
     }
 
     fn is_merged(&self, oid: &Oid) -> bool {
@@ -558,11 +571,14 @@ impl Judge<'_> {
             self.commits(&branch.oid, used, Some(branch))?
         };
         let mut reasons = Vec::new();
-        if decision.status == Status::Done
-            && self.has_stash(&Head::Branch(branch.name.clone()), &[])
-        {
+        if decision.status == Status::Done {
+            if self.has_stash(&Head::Branch(branch.name.clone()), &[]) {
+                reasons.push("a stash was made on it".to_owned());
+            }
+            reasons.extend(self.protection());
+        }
+        if !reasons.is_empty() {
             decision.status = Status::Keep;
-            reasons.push("a stash was made on it".to_owned());
         }
         reasons.push(decision.reason);
         Ok(Item {

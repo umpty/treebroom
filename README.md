@@ -64,7 +64,7 @@ treebroom empty --older-than 7 ~/code
 - A stash that was made in it. A rebase, merge, cherry-pick, revert or bisect in progress.
 - Another repository inside it, however deep. Commits, stashes and files in its submodules.
 - Large files of Git LFS that the repository does not hold.
-- A lock, something mounted in it, directories of another user, or a running program that works in it.
+- A lock, something mounted in it, directories of another user, write protection, or a running program that works in it.
 - Anything that cannot be examined.
 
 ### What counts as merged

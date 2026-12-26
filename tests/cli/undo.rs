@@ -233,6 +233,19 @@ fn a_branch_that_is_checked_out_again() {
 }
 
 #[test]
+fn a_worktree_with_relative_paths() {
+    let lab = Lab::new();
+    // Older versions of git do not know the setting and write absolute paths.
+    lab.git_in("repo", &["config", "worktree.useRelativePaths", "true"]);
+    lab.squashed_worktree("work");
+    let files = snapshot(&lab.path("work"));
+    assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+    assert_eq!(lab.run(&["undo"]).code, Some(0));
+    assert_eq!(snapshot(&lab.path("work")), files);
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn a_repository_that_moved_since() {
     let lab = Lab::new();
     lab.squashed_worktree("work");
