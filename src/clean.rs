@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::archive::{Kept, Plan, PlannedBranch, PlannedWorktree, Stage, is_being_collected};
+use crate::archive::{Due, Kept, Plan, PlannedBranch, PlannedWorktree, Stage, is_being_collected};
 use crate::error::{Error, Result};
 use crate::examine::{Findings, Halves};
 use crate::git;
@@ -236,9 +236,21 @@ pub(crate) fn expiry(kept: &Kept, days: u64, now: u64) -> Expiry {
         return Expiry::No;
     }
     match record.due {
-        Some(due) if now >= due.saturating_add(DAY) => Expiry::Over,
+        Some(due) if due.days >= days && now >= due.time.saturating_add(DAY) => Expiry::Over,
         _ => Expiry::Due,
     }
+}
+
+/// What the record of a copy should say about its age: that it was found too old
+/// now or before, and nothing when that was the mistake of a wrong clock.
+pub(crate) fn next_due(kept: &Kept, days: u64, now: u64) -> Option<Due> {
+    let is_believed = |due: &Due| due.time <= now && is_older(kept, due.days, now);
+    let known = kept.record.due.filter(is_believed);
+    let is_enough = known.is_some_and(|due| due.days >= days);
+    if expiry(kept, days, now) == Expiry::Due && !is_enough {
+        return Some(Due { time: now, days });
+    }
+    known
 }
 
 /// The name of an item that is kept, for people.

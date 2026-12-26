@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::archive::{self, Archive, Kept};
+use crate::archive::{self, Archive, Kept, Unreadable};
 use crate::discover::{Discovery, discover};
 use crate::error::{Error, Result};
 use crate::examine::Findings;
@@ -110,10 +110,13 @@ pub(crate) fn survey(
     let owned = |mut repository: Repository| {
         let archive = archive::read(&repository.common).unwrap_or_else(|error| Archive {
             kept: Vec::new(),
-            unreadable: vec![error],
+            unreadable: vec![Unreadable {
+                run: String::new(),
+                error,
+            }],
         });
         repository.has_unreadable_records = !archive.unreadable.is_empty();
-        problems.extend(archive.unreadable);
+        problems.extend(archive.unreadable.into_iter().map(|bad| bad.error));
         let own: Vec<Findings> = findings.by_ref().take(repository.worktrees.len()).collect();
         (repository, own, archive.kept)
     };

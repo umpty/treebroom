@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::archive::{self, Kept, Lock, Stage, run_name};
-use crate::clean::{Expiry, Outcome, Run, expiry, is_older, title};
+use crate::clean::{Expiry, Outcome, Run, expiry, is_older, next_due, title};
 use crate::discover::discover;
 use crate::error::Error;
 use crate::git;
@@ -126,6 +126,9 @@ Examples:
 
 const EMPTY_HELP: &str = "\
 What was deleted this way cannot come back.
+
+With --yes nobody sees the list, and a clock can be wrong. Then --older-than
+deletes only what an earlier run, at least a day before, also found too old.
 
 With --json every line is one item as in undo, with the action would_delete,
 deleted or failed.
@@ -615,7 +618,7 @@ fn plan(clean: &Clean, survey: Survey) -> Vec<Surveyed> {
     let mut planned = Vec::new();
     for mut surveyed in survey.repositories {
         if !clean.consent.dry_run {
-            mark_due(&mut surveyed, clean.undo_days, now);
+            mark_due(&mut surveyed.kept, clean.undo_days, now);
         }
         surveyed.items.retain(goes);
         if surveyed.repository.has_unreadable_records {
@@ -633,27 +636,20 @@ fn plan(clean: &Clean, survey: Survey) -> Vec<Surveyed> {
 }
 
 /// Writes down which copies are due, so that a run after this one deletes them.
-fn mark_due(surveyed: &mut Surveyed, days: u64, now: u64) {
-    let common = &surveyed.repository.common;
-    let changes = |kept: &Kept| match (expiry(kept, days, now), kept.record.due) {
-        (Expiry::Due, due) => due.is_none_or(|due| due > now).then_some(Some(now)),
-        (Expiry::No, Some(_)) => Some(None),
-        _ => None,
-    };
-    if !surveyed.kept.iter().any(|kept| changes(kept).is_some()) {
-        return;
-    }
-    let marked = Lock::take(common).and_then(|_lock| {
-        for kept in &mut surveyed.kept {
-            if let Some(due) = changes(kept) {
-                kept.mark_due(due)?;
-            }
+fn mark_due(all: &mut [Kept], days: u64, now: u64) -> Went {
+    let mut went = Went::Well;
+    for kept in all {
+        let due = next_due(kept, days, now);
+        if due == kept.record.due {
+            continue;
         }
-        Ok(())
-    });
-    if let Err(error) = marked {
-        complain(&error);
+        let common = kept.common.clone();
+        if let Err(error) = Lock::take(&common).and_then(|_lock| kept.mark_due(due)) {
+            complain(&error);
+            went = Went::Badly;
+        }
     }
+    went
 }
 
 fn show_plan(clean: &Clean, planned: &[Surveyed]) -> Result<(), Failure> {
@@ -816,11 +812,13 @@ fn remove_all(
     Ok(went)
 }
 
-/// Everything that is kept for undo in the repositories under some paths.
-fn all_kept(paths: &[PathBuf], signal: &Signal) -> Result<(Vec<Kept>, Went), Failure> {
+/// Everything that is kept for undo in the repositories under some paths, and
+/// the last run that has a record nobody can read.
+fn all_kept(paths: &[PathBuf], signal: &Signal) -> Result<(Vec<Kept>, Went, String), Failure> {
     git::check_version()?;
     let discovery = discover(paths, signal)?;
     let mut all = Vec::new();
+    let mut last_unreadable = String::new();
     let mut went = Went::Well;
     for problem in &discovery.problems {
         complain(problem);
@@ -831,8 +829,9 @@ fn all_kept(paths: &[PathBuf], signal: &Signal) -> Result<(Vec<Kept>, Went), Fai
         match archive {
             Ok(archive) => {
                 all.extend(archive.kept);
-                for error in archive.unreadable {
-                    complain(&error);
+                for bad in archive.unreadable {
+                    complain(&bad.error);
+                    last_unreadable = last_unreadable.max(bad.run);
                     went = Went::Badly;
                 }
             }
@@ -843,7 +842,7 @@ fn all_kept(paths: &[PathBuf], signal: &Signal) -> Result<(Vec<Kept>, Went), Fai
         }
     }
     all.sort_by(|one, other| one.run.cmp(&other.run));
-    Ok((all, went))
+    Ok((all, went, last_unreadable))
 }
 
 fn show_kept(
@@ -868,7 +867,7 @@ fn show_kept(
 
 fn run_undo(undo: &Undo, signal: &Signal) -> Result<ExitCode, Failure> {
     let output = &undo.output;
-    let (mut all, mut went) = all_kept(&undo.paths, signal)?;
+    let (mut all, mut went, last_unreadable) = all_kept(&undo.paths, signal)?;
     if undo.list {
         for kept in all
             .iter()
@@ -884,6 +883,13 @@ fn run_undo(undo: &Undo, signal: &Signal) -> Result<ExitCode, Failure> {
         return Ok(went.into());
     }
     let last = all.last().map(|kept| kept.run.clone());
+    if undo.run.is_none() && !last_unreadable.is_empty() && last <= Some(last_unreadable.clone()) {
+        complain(&format!(
+            "the last run is {last_unreadable}, and a record of it cannot be read. Name a run \
+             with --run, treebroom undo --list shows them"
+        ));
+        return Ok(ExitCode::FAILURE);
+    }
     let Some(run) = undo.run.clone().or(last) else {
         complain(&"nothing is kept for undo here");
         return Ok(ExitCode::FAILURE);
@@ -899,11 +905,13 @@ fn run_undo(undo: &Undo, signal: &Signal) -> Result<ExitCode, Failure> {
     let mut restored = 0;
     for kept in &all {
         signal.check()?;
-        if undo.dry_run {
-            show_kept(output, kept, "would_restore", None)?;
-            continue;
-        }
-        match Lock::take(&kept.common).and_then(|_lock| kept.restore()) {
+        let result = if undo.dry_run {
+            kept.check()
+        } else {
+            Lock::take(&kept.common).and_then(|_lock| kept.restore())
+        };
+        match result {
+            Ok(()) if undo.dry_run => show_kept(output, kept, "would_restore", None)?,
             Ok(()) => {
                 restored += 1;
                 show_kept(output, kept, "restored", None)?;
@@ -937,7 +945,7 @@ fn run_empty(empty: &Empty, signal: &Signal) -> Result<ExitCode, Failure> {
         return Ok(nobody_to_ask());
     }
     let output = &empty.output;
-    let (mut all, mut went) = all_kept(&empty.paths, signal)?;
+    let (mut all, mut went, _) = all_kept(&empty.paths, signal)?;
     for kept in all
         .iter()
         .filter(|kept| kept.record.state == Stage::Removing)
@@ -950,8 +958,31 @@ fn run_empty(empty: &Empty, signal: &Signal) -> Result<ExitCode, Failure> {
         went = Went::Badly;
     }
     let now = seconds(SystemTime::now());
+    let days = empty.older_than;
+    // Nobody looks at the list, and the clock can be wrong.
+    let is_unseen = empty.consent.yes && days > 0;
+    if is_unseen {
+        if !empty.consent.dry_run && mark_due(&mut all, days, now) == Went::Badly {
+            went = Went::Badly;
+        }
+        let due = all
+            .iter()
+            .filter(|kept| expiry(kept, days, now) == Expiry::Due);
+        let due = due.count() as u64;
+        if due > 0 && !output.quiet {
+            complain(&format!(
+                "{} can go when a run a day later finds the same age",
+                count(due, "item")
+            ));
+        }
+    }
     all.retain(|kept| {
-        kept.record.state != Stage::Removing && is_older(kept, empty.older_than, now)
+        let is_over = if is_unseen {
+            expiry(kept, days, now) == Expiry::Over
+        } else {
+            is_older(kept, days, now)
+        };
+        kept.record.state != Stage::Removing && is_over
     });
     let bytes = all.iter().map(|kept| kept.record.bytes).sum();
     let amount = format!("{} of {}", count(all.len() as u64, "item"), size(bytes));

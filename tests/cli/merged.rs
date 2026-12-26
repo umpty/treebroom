@@ -388,6 +388,9 @@ fn a_missing_object_only_hides_what_needs_it() {
         (status("easy"), status("side")),
         ("done".into(), "unsure".into())
     );
+    let reason = "the content of app.txt is not here to compare";
+    assert!(answer.out.contains(reason), "{answer:?}");
+    assert!(!answer.out.contains("is not the same"), "{answer:?}");
 }
 
 #[test]

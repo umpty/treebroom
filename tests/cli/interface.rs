@@ -144,6 +144,12 @@ fn a_summary_tells_what_ignored_files_hold_back() {
             "{answer:?}"
         );
     }
+    for (value, is_yes) in [("", false), ("false", false), ("on", true)] {
+        lab.git_in("repo", &["config", "treebroom.generated", value]);
+        let answer = lab.run(&["list"]);
+        let found = answer.err.contains("2 worktrees and 2 branches of");
+        assert_eq!(found, is_yes, "{value:?}: {answer:?}");
+    }
     lab.git_in("repo", &["config", "treebroom.generated", "true"]);
     assert!(
         lab.run(&["list"])

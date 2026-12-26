@@ -149,7 +149,8 @@ impl Config {
         for part in parts(&answer) {
             let end = part.iter().position(|byte| *byte == b'\n');
             let (name, value) = part.split_at(end.unwrap_or(part.len()));
-            let value = value.strip_prefix(b"\n").unwrap_or_default().to_vec();
+            // A setting without a value is a yes, and an empty one is a no.
+            let value = value.strip_prefix(b"\n").unwrap_or(b"true").to_vec();
             config.0.entry(name.to_vec()).or_default().push(value);
         }
         Ok(config)
@@ -521,12 +522,9 @@ const GENERATED: [&str; 11] = [
 fn disposable(choices: &Choices, config: &Config) -> Vec<String> {
     let mut all = patterns(&choices.disposable, config, "treebroom.disposable");
     let configured = config.last("treebroom.generated");
-    // Git takes a setting without a value for yes.
     let is_yes = |value: &OsStr| {
         let value = value.to_ascii_lowercase();
-        ["", "true", "yes", "on", "1"]
-            .iter()
-            .any(|yes| value == *yes)
+        ["true", "yes", "on", "1"].iter().any(|yes| value == *yes)
     };
     if choices.generated || configured.is_some_and(is_yes) {
         all.extend(GENERATED.map(str::to_owned));

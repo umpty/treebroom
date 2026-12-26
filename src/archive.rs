@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::discover::KEPT_BESIDE;
+use crate::discover::{KEPT_BESIDE, target};
 use crate::error::{Error, Result};
 use crate::git::{self, Git, Oid, Place};
 use crate::reflog;
-use crate::repository::checked_out;
+use crate::repository::{checked_out, is_writable};
 use crate::text::quote;
 
 const FOLDER: &str = "treebroom";
@@ -76,9 +76,15 @@ pub(crate) struct Record {
     pub(crate) branch: Option<KeptBranch>,
     /// Space that is still taken.
     pub(crate) bytes: u64,
-    /// When a run first found that its time is over.
     #[serde(default)]
-    pub(crate) due: Option<u64>,
+    pub(crate) due: Option<Due>,
+}
+
+/// When a run first found that a copy was older than a number of days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Due {
+    pub(crate) time: u64,
+    pub(crate) days: u64,
 }
 
 /// How far a removal is. A program can be killed in each of them.
@@ -276,7 +282,12 @@ impl Kept {
             },
         };
         kept.save()?;
-        kept.hold(&plan.needed, plan.commits)?;
+        if let Err(error) = kept.hold(&plan.needed, plan.commits) {
+            // Nothing went yet, so nothing may be left that says it did. A
+            // reference to a missing object would also stop git gc.
+            kept.forget()?;
+            return Err(error);
+        }
         Ok(kept)
     }
 
@@ -485,33 +496,83 @@ impl Kept {
         self.restore()
     }
 
-    /// Brings back whatever of it is not where it was. Works from every state
-    /// that a killed removal or a killed undo can leave.
-    pub(crate) fn restore(&self) -> Result<()> {
+    /// Looks whether all of it can come back, and changes nothing.
+    pub(crate) fn check(&self) -> Result<()> {
         if self.record.state == Stage::Deleting {
             return Err(Error::Refused(
                 "it was already being deleted for good".to_owned(),
             ));
         }
-        let files = self.files();
-        let is_away = exists(&files);
-        let home = self
-            .record
-            .worktree
-            .as_ref()
-            .map(|worktree| worktree.path.path());
-        if let Some(home) = home.filter(|home| is_away && exists(home)) {
-            return Err(Error::Refused(format!(
-                "{} exists again, move it away first",
-                quote(&home)
-            )));
+        if let Some(worktree) = &self.record.worktree {
+            self.check_worktree(worktree)?;
         }
+        if let Some(branch) = &self.record.branch {
+            self.check_branch(branch)?;
+        }
+        Ok(())
+    }
+
+    fn check_worktree(&self, worktree: &KeptWorktree) -> Result<()> {
+        let refuse = |reason: String| Err(Error::Refused(reason));
+        let home = worktree.path.path();
+        let has_admin = exists(&self.admin());
+        if !has_admin && !worktree.had_files && !is_admin(&self.home_admin(worktree)) {
+            return refuse("what git kept of it is gone".to_owned());
+        }
+        if worktree.had_files {
+            let files = self.files();
+            match (exists(&files), exists(&home)) {
+                (true, true) => {
+                    return refuse(format!("{} exists again, move it away first", quote(&home)));
+                }
+                (false, false) => {
+                    return refuse(format!(
+                        "its files are not at {}, a disk may be missing",
+                        quote(&files)
+                    ));
+                }
+                (true, false) => {
+                    if !(has_admin || is_admin(&self.home_admin(worktree))) {
+                        return refuse("what git kept of it is gone".to_owned());
+                    }
+                    if target(&files.join(".git")).ok().flatten().is_none() {
+                        return refuse(format!("{} is no worktree any more", quote(&files)));
+                    }
+                    let around = home.ancestors().skip(1).find(|path| exists(path));
+                    if !around.is_some_and(is_writable) {
+                        return refuse(format!("{} cannot be made there", quote(&home)));
+                    }
+                }
+                (false, true) => {
+                    // The files never went, or are back. They are only the same
+                    // ones when no other worktree has them.
+                    let points_to = target(&home.join(".git")).ok().flatten();
+                    let is_ours = points_to.is_some_and(|admin| is_admin(&admin) != has_admin);
+                    if !is_ours {
+                        return refuse(format!(
+                            "another worktree may be at {} now. Move it away, and the files that were there before to {}",
+                            quote(&home),
+                            quote(&files)
+                        ));
+                    }
+                }
+            }
+        }
+        self.free_admin(worktree).map(drop)
+    }
+
+    /// Brings back whatever of it is not where it was. Works from every state
+    /// that a killed removal or a killed undo can leave.
+    pub(crate) fn restore(&self) -> Result<()> {
+        self.check()?;
         if let Some(branch) = &self.record.branch {
             self.restore_branch(branch)?;
         }
         let Some(worktree) = &self.record.worktree else {
             return self.forget();
         };
+        let files = self.files();
+        let is_away = exists(&files);
         if self.record.state == Stage::Kept && is_away {
             for build in &worktree.builds {
                 // What a killed run left of it does no harm if it stays.
@@ -530,6 +591,7 @@ impl Kept {
                 point_to(&home, &admin)?;
             }
             private_parent(&admin)?;
+            remove_empty(&admin);
             fs::rename(self.admin(), &admin).map_err(Error::file(&admin))?;
         }
         if worktree.had_files {
@@ -566,7 +628,7 @@ impl Kept {
             return Ok(admin);
         }
         // Git itself can leave empty directories behind that belong to nothing.
-        if !exists(&admin.join("gitdir")) && remove_empty(&admin) {
+        if !is_admin(&admin) && is_empty(&admin) {
             return Ok(admin);
         }
         let name = worktree.name.name();
@@ -585,8 +647,7 @@ impl Kept {
         Ok(free.find(|path| !exists(path)).unwrap_or(admin))
     }
 
-    fn restore_branch(&self, branch: &KeptBranch) -> Result<()> {
-        let place = Place::Repository(&self.common);
+    fn check_branch(&self, branch: &KeptBranch) -> Result<()> {
         let name = branch.name.name();
         let own = self
             .record
@@ -599,17 +660,25 @@ impl Kept {
                 quote(&name)
             )));
         }
-        let reference = git::joined("refs/heads/", &name);
-        let found = git::branch_commit(&self.common, &name)?;
-        if found
-            .as_ref()
-            .is_some_and(|commit| commit.as_str() != branch.commit)
-        {
-            return Err(Error::Refused(format!(
+        let commit = Oid::parse(branch.commit.as_bytes());
+        match git::branch_commit(&self.common, &name)? {
+            Some(found) if Some(&found) != commit.as_ref() => Err(Error::Refused(format!(
                 "a newer branch is named {} too, rename it first",
                 quote(&name)
-            )));
+            ))),
+            None if self.there(commit.as_slice())?.is_empty() => Err(Error::Refused(format!(
+                "the commit of {} is gone",
+                quote(&name)
+            ))),
+            _ => Ok(()),
         }
+    }
+
+    fn restore_branch(&self, branch: &KeptBranch) -> Result<()> {
+        let place = Place::Repository(&self.common);
+        let name = branch.name.name();
+        let reference = git::joined("refs/heads/", &name);
+        let found = git::branch_commit(&self.common, &name)?;
         // What follows is repeated when an undo was killed on the way.
         let log = self.common.join("logs").join(&reference);
         if found.is_none() {
@@ -705,7 +774,7 @@ impl Kept {
 
     /// Writes down when a run first found that the time of this copy is over, or
     /// takes that back.
-    pub(crate) fn mark_due(&mut self, due: Option<u64>) -> Result<()> {
+    pub(crate) fn mark_due(&mut self, due: Option<Due>) -> Result<()> {
         self.record.due = due;
         self.save()
     }
@@ -767,7 +836,14 @@ pub(crate) struct Archive {
     /// Oldest first.
     pub(crate) kept: Vec<Kept>,
     /// Records that this version cannot read. What they stand for is left alone.
-    pub(crate) unreadable: Vec<Error>,
+    pub(crate) unreadable: Vec<Unreadable>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Unreadable {
+    /// The run that the name of the record tells.
+    pub(crate) run: String,
+    pub(crate) error: Error,
 }
 
 /// Reads every record of a repository. One that cannot be read hides no other.
@@ -800,7 +876,10 @@ pub(crate) fn read(common: &Path) -> Result<Archive> {
                 held: Vec::new(),
                 record,
             }),
-            Err(error) => archive.unreadable.push(error),
+            Err(error) => archive.unreadable.push(Unreadable {
+                run: run.to_owned(),
+                error,
+            }),
         }
     }
     let order = |kept: &Kept| (kept.run.clone(), kept.number);
@@ -848,15 +927,32 @@ fn point_to(files: &Path, admin: &Path) -> Result<()> {
     fs::write(&dot, changed.as_bytes()).map_err(Error::file(&dot))
 }
 
-/// Removes a directory that holds nothing but directories, and tells whether it
-/// is gone.
-fn remove_empty(directory: &Path) -> bool {
+/// Whether git keeps a worktree in this directory.
+fn is_admin(directory: &Path) -> bool {
+    exists(&directory.join("gitdir"))
+}
+
+/// Whether a directory holds nothing but directories.
+fn is_empty(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        entry.is_ok_and(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_empty(&entry.path())
+        })
+    })
+}
+
+/// Removes a directory that holds nothing but directories.
+fn remove_empty(directory: &Path) {
     for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !remove_empty(&entry.path()) {
-            return false;
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty(&entry.path());
         }
     }
-    fs::remove_dir(directory).is_ok()
+    // One with something in it stays, which is the point.
+    _ = fs::remove_dir(directory);
 }
 
 /// The settings of one branch in the configuration of the repository. One
@@ -972,12 +1068,7 @@ mod tests {
         // Without files the second step fails.
         assert!(kept.take_worktree().is_err());
         assert!(exists(&kept.admin()) && !exists(&common.join("worktrees/work")));
-        // A file in the way of the first step stops the second one.
-        fs::create_dir(kept.files()).unwrap();
-        fs::write(root.path().join("file"), "").unwrap();
-        if let Some(worktree) = &mut kept.record.worktree {
-            worktree.path = Bytes::new(root.path().join("file/work"));
-        }
+        // Without files nothing comes back at all.
         assert!(kept.restore().is_err());
         assert!(exists(&kept.admin()));
     }

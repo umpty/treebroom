@@ -531,51 +531,219 @@ fn a_setting_without_a_value() {
     assert_eq!(lab.git_in("repo", &get), "true");
 }
 
-/// Changes a number in the only record.
-fn set_time(lab: &Lab, field: &str, time: u64) {
+/// Changes a field in the only record.
+fn set(lab: &Lab, field: &str, value: serde_json::Value) {
     let path = kept(lab, "json");
     let mut record: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    record[field] = time.into();
+    record[field] = value;
     fs::write(path, record.to_string()).unwrap();
+}
+
+const DAY: u64 = 86_400;
+
+fn now() -> u64 {
+    let now = std::time::SystemTime::now();
+    now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn copies(lab: &Lab) -> usize {
+    lab.run(&["undo", "--list"]).out.lines().count()
 }
 
 #[test]
 fn an_old_copy_goes_only_when_two_runs_find_it_old() {
-    const DAY: u64 = 86_400;
     let lab = Lab::new();
     lab.squashed_worktree("work");
     lab.run(&["clean", "--yes"]);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    set_time(&lab, "time", now - 40 * DAY);
-    let left = |lab: &Lab| lab.run(&["undo", "--list"]).out.lines().count();
+    set(&lab, "time", (now() - 40 * DAY).into());
     // The first one could have a wrong clock.
     for _ in 0..2 {
         let answer = lab.run(&["clean", "--yes"]);
-        assert_eq!((left(&lab), answer.out.as_str()), (1, ""), "{answer:?}");
+        assert_eq!((copies(&lab), answer.out.as_str()), (1, ""), "{answer:?}");
     }
     // The clock was ahead when it was found, and is right again.
-    set_time(&lab, "due", now + 100 * DAY);
+    set(
+        &lab,
+        "due",
+        serde_json::json!({"time": now() + 100 * DAY, "days": 30}),
+    );
     lab.run(&["clean", "--yes"]);
-    assert_eq!(left(&lab), 1);
-    set_time(&lab, "due", now - 2 * DAY);
+    assert_eq!(copies(&lab), 1);
+    set(
+        &lab,
+        "due",
+        serde_json::json!({"time": now() - 2 * DAY, "days": 30}),
+    );
     let answer = lab.run(&["clean", "--dry-run"]);
     let line = "deleted for good: ../work [work], removed 40 days ago";
     assert!(answer.out.contains(line), "{answer:?}");
     let lines = lab.run(&["clean", "--dry-run", "--json"]).lines();
-    assert_eq!(
-        (&lines[0]["action"], &lines[0]["branch"]),
-        (&"would_delete".into(), &"work".into())
-    );
+    let (action, branch) = (&lines[0]["action"], &lines[0]["branch"]);
+    assert_eq!((action, branch), (&"would_delete".into(), &"work".into()));
     let answer = lab.run(&["clean", "--yes"]);
+    let deleted = "deleted ../work [work]\n";
     assert_eq!(
-        (left(&lab), answer.out.as_str()),
-        (0, "deleted ../work [work]\n"),
+        (copies(&lab), answer.out.as_str()),
+        (0, deleted),
         "{answer:?}"
     );
+}
+
+#[test]
+fn a_clock_that_is_right_again_starts_over() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    // A run with a clock that was ahead found a new copy old.
+    set(
+        &lab,
+        "due",
+        serde_json::json!({"time": now() - 2 * DAY, "days": 30}),
+    );
+    lab.run(&["clean", "--yes"]);
+    // Later the clock is ahead once more.
+    set(&lab, "time", (now() - 40 * DAY).into());
+    let answer = lab.run(&["clean", "--yes"]);
+    assert_eq!(copies(&lab), 1, "{answer:?}");
+}
+
+#[test]
+fn emptying_by_age_without_a_question_does_not_trust_one_clock() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    // This is how a new copy looks to a clock that is ahead.
+    set(&lab, "time", (now() - 40 * DAY).into());
+    let arguments = ["empty", "--older-than", "7", "--yes"];
+    for _ in 0..2 {
+        let answer = lab.run(&arguments);
+        assert_eq!(copies(&lab), 1, "{answer:?}");
+        let hint = "1 item can go when a run a day later finds the same age";
+        assert!(answer.err.contains(hint), "{answer:?}");
+        // A run that asks for more days in between does not start it over.
+        lab.run(&["empty", "--older-than", "60", "--yes"]);
+    }
+    set(
+        &lab,
+        "due",
+        serde_json::json!({"time": now() - 2 * DAY, "days": 7}),
+    );
+    // A week is not a month.
+    lab.run(&["empty", "--older-than", "30", "--yes"]);
+    assert_eq!(copies(&lab), 1);
+    set(
+        &lab,
+        "due",
+        serde_json::json!({"time": now() - 2 * DAY, "days": 7}),
+    );
+    let answer = lab.run(&arguments);
+    assert_eq!(copies(&lab), 0, "{answer:?}");
+}
+
+#[test]
+fn the_last_run_is_not_the_one_before_it() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    lab.run(&["clean", "--yes"]);
+    let bad = lab.path("repo/.git/treebroom/29990101-000000.1.json");
+    fs::write(&bad, "{}").unwrap();
+    let answer = lab.run(&["undo"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(
+        answer.err.contains("the last run is 29990101-000000"),
+        "{answer:?}"
+    );
+    assert!(!lab.path("work").exists());
+    let run = kept_run(&lab);
+    lab.run(&["undo", "--run", &run]);
+    assert!(lab.path("work").exists());
+}
+
+/// The name of the run that a readable record belongs to.
+fn kept_run(lab: &Lab) -> String {
+    let line = &lab.run(&["undo", "--list", "--json"]).lines()[0];
+    line["run"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_newer_worktree_in_the_place_of_a_killed_one() {
+    let lab = Lab::new();
+    lab.squashed_worktree("work");
+    let files = snapshot(&lab.path("work"));
+    let head = lab.git_in("work", &["rev-parse", "HEAD"]);
+    lab.run(&["clean", "--yes"]);
+    // Killed after what git keeps went, and before the files did.
+    set(&lab, "state", "removing".into());
+    lab.git_in("repo", &["branch", "work", &head]);
+    fs::rename(kept(&lab, "files"), lab.path("old")).unwrap();
+    let arguments = [
+        "worktree", "add", "--quiet", "-b", "newer", "../work", "main",
+    ];
+    lab.git_in("repo", &arguments);
+    lab.write("work/unsaved.txt", "unsaved\n");
+    let newer = snapshot(&lab.path("work"));
+    let answer = lab.run(&["undo"]);
+    assert_eq!(snapshot(&lab.path("work")), newer, "{answer:?}");
+    assert_eq!(lab.git_in("work", &["branch", "--show-current"]), "newer");
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert_eq!(lab.run(&["undo", "--dry-run"]).code, Some(1));
+    // The message tells the way out.
+    let place = answer
+        .err
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    fs::rename(lab.path("old"), place).unwrap();
+    lab.git_in("repo", &["worktree", "move", "work", "../moved"]);
+    let answer = lab.run(&["undo"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(lab.git_in("work", &["branch", "--show-current"]), "work");
+    assert_eq!(lab.git_in("work", &["status", "--porcelain"]), "");
+    assert_eq!(snapshot(&lab.path("work")).len(), files.len());
+    assert_eq!(lab.git_in("moved", &["branch", "--show-current"]), "newer");
+}
+
+#[test]
+fn an_undo_that_cannot_work_changes_nothing() {
+    type Change = fn(&Lab);
+    let changes: [(Change, &str); 4] = [
+        (|lab| lab.write("work/mine.txt", "mine\n"), "exists again"),
+        (
+            |lab| _ = lab.git_in("repo", &["branch", "work", "main"]),
+            "a newer branch is named work too",
+        ),
+        (
+            |lab| fs::remove_dir_all(kept(lab, "files")).unwrap(),
+            "a disk may be missing",
+        ),
+        (
+            |lab| fs::remove_dir_all(kept(lab, "admin")).unwrap(),
+            "what git kept of it is gone",
+        ),
+    ];
+    for (change, reason) in changes {
+        let lab = Lab::new();
+        lab.squashed_worktree("work");
+        lab.run(&["clean", "--yes"]);
+        change(&lab);
+        lab.write("repo/.git/treebroom/lock", "");
+        let before = snapshot(&lab.root);
+        let refs = lab.git_in("repo", &["for-each-ref"]);
+        for arguments in [&["undo", "--dry-run"][..], &["undo"]] {
+            let answer = lab.run(arguments);
+            assert_eq!(answer.code, Some(1), "{answer:?}");
+            assert!(answer.err.contains(reason), "{reason}: {answer:?}");
+            assert_eq!(lab.git_in("repo", &["for-each-ref"]), refs);
+        }
+        let names = |all: &[(std::path::PathBuf, String)]| {
+            all.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&snapshot(&lab.root)), names(&before), "{reason}");
+    }
 }
 
 #[test]
@@ -781,35 +949,94 @@ fn two_runs_at_once_do_not_mix() {
     assert!(lab.path("work").exists());
 }
 
+/// A merged worktree on another file system, in a directory that a test can take
+/// away like a disk.
+#[cfg(target_os = "linux")]
+struct Disk {
+    folder: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl Disk {
+    fn new(lab: &Lab) -> Self {
+        let folder = tempfile::tempdir_in("/dev/shm").unwrap();
+        let disk = Self { folder };
+        fs::create_dir(disk.path("disk")).unwrap();
+        let path = disk.path("disk/work");
+        let name = path.to_str().unwrap();
+        lab.git_in(
+            "repo",
+            &["worktree", "add", "--quiet", "-b", "work", name, "main"],
+        );
+        fs::write(path.join("x.txt"), "x\n").unwrap();
+        lab.git(&path, &["add", "x.txt"]);
+        lab.git(&path, &["commit", "--quiet", "--message", "x"]);
+        lab.git(&path, &["update-ref", "refs/worktree/mine", "HEAD"]);
+        lab.git_in(
+            "repo",
+            &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
+        );
+        disk
+    }
+
+    fn path(&self, path: &str) -> std::path::PathBuf {
+        self.folder.path().join(path)
+    }
+
+    fn unmount(&self) {
+        fs::rename(self.path("disk"), self.path("away")).unwrap();
+    }
+
+    fn mount(&self) {
+        fs::rename(self.path("away"), self.path("disk")).unwrap();
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
-fn a_copy_on_a_disk_that_is_missing() {
+fn an_undo_while_the_disk_is_missing_costs_nothing() {
     let lab = Lab::new();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
-    let disk = other.path().join("disk");
-    fs::create_dir(&disk).unwrap();
-    let path = disk.join("work");
-    let name = path.to_str().unwrap();
-    lab.git_in(
-        "repo",
-        &["worktree", "add", "--quiet", "-b", "work", name, "main"],
-    );
-    fs::write(path.join("x.txt"), "x\n").unwrap();
-    lab.git(&path, &["add", "x.txt"]);
-    lab.git(&path, &["commit", "--quiet", "--message", "x"]);
-    lab.git_in(
-        "repo",
-        &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
-    );
+    let disk = Disk::new(&lab);
+    let work = disk.path("disk/work");
+    let files = snapshot(&work);
+    let admin = snapshot(&lab.path("repo/.git/worktrees/work"));
     assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
-    fs::rename(&disk, other.path().join("away")).unwrap();
-    let answer = lab.run(&["empty", "--yes"]);
-    assert_eq!(answer.code, Some(1), "{answer:?}");
-    assert!(
-        answer.err.contains("is not there, its disk may be missing"),
-        "{answer:?}"
-    );
-    fs::rename(other.path().join("away"), &disk).unwrap();
-    assert_eq!(lab.run(&["undo"]).code, Some(0));
-    assert!(path.join("x.txt").exists());
+    disk.unmount();
+    // Neither the undo nor what git does afterwards may cost anything.
+    let answers = [lab.run(&["undo"]), lab.run(&["undo", "--dry-run"])];
+    lab.git_in("repo", &["worktree", "prune", "--expire", "now"]);
+    lab.git_in("repo", &["gc", "--quiet", "--prune=now"]);
+    disk.mount();
+    let answer = lab.run(&["undo"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(snapshot(&work), files);
+    assert_eq!(snapshot(&lab.path("repo/.git/worktrees/work")), admin);
+    assert_eq!(lab.git(&work, &["status", "--porcelain"]), "");
+    lab.git(&work, &["log", "-1", "refs/worktree/mine"]);
+    for answer in answers {
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert!(answer.err.contains("a disk may be missing"), "{answer:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copy_on_a_disk_that_is_missing_is_not_deleted() {
+    for state in ["kept", "deleting"] {
+        let lab = Lab::new();
+        let disk = Disk::new(&lab);
+        assert_eq!(lab.run(&["clean", "--yes"]).code, Some(0));
+        set(&lab, "state", state.into());
+        disk.unmount();
+        let answer = lab.run(&["empty", "--yes"]);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert!(
+            answer.err.contains("is not there, its disk may be missing"),
+            "{answer:?}"
+        );
+        assert!(kept(&lab, "json").exists());
+        disk.mount();
+        assert_eq!(lab.run(&["empty", "--yes"]).code, Some(0));
+        assert_eq!(fs::read_dir(disk.path("disk")).unwrap().count(), 0);
+    }
 }
