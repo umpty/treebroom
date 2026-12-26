@@ -4,8 +4,6 @@
 
 Shows which git worktrees and branches are done, removes them without losing work, and can undo it.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
