@@ -537,6 +537,12 @@ fn ask_for_head(common: &Path, admin: &Path) -> Result<Head> {
     Oid::from_answer("rev-parse", &answer).map(Head::Detached)
 }
 
+/// Whether this user may add, rename and remove what lies in a directory.
+pub(crate) fn is_writable(directory: &Path) -> bool {
+    let wanted = rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK;
+    rustix::fs::access(directory, wanted).is_ok()
+}
+
 /// The branches that a worktree works on right now, except the one that git
 /// keeps in the directory `but`.
 pub(crate) fn checked_out(common: &Path, but: Option<&Path>) -> Result<HashSet<OsString>> {

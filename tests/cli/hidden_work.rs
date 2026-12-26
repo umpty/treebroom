@@ -513,6 +513,53 @@ fn a_program_that_was_started_with_a_path_in_it() {
 }
 
 #[test]
+fn what_is_write_protected() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let lab = Lab::new();
+    fs::create_dir(lab.path("around")).unwrap();
+    let arguments = [
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "work",
+        "../around/work",
+        "main",
+    ];
+    lab.git_in("repo", &arguments);
+    lab.write("around/work/x.txt", "x\n");
+    lab.commit("around/work", "x");
+    lab.git_in(
+        "repo",
+        &["merge", "--quiet", "--no-ff", "--no-edit", "work"],
+    );
+    lab.git_in("repo", &["branch", "side", "work"]);
+    for (path, name, reason) in [
+        (
+            "around",
+            "around/work",
+            "the one around it is write protected",
+        ),
+        ("around/work", "around/work", "its directory or"),
+        (
+            "repo/.git",
+            "around/work",
+            "its repository is write protected",
+        ),
+        ("repo/.git", "side", "its repository is write protected"),
+    ] {
+        lab.verdict(name).is_done();
+        let set = |mode| fs::set_permissions(lab.path(path), fs::Permissions::from_mode(mode));
+        set(0o500).unwrap();
+        let verdict = lab.verdict(name);
+        set(0o755).unwrap();
+        verdict.stays_because(reason);
+    }
+}
+
+#[test]
 fn a_directory_that_cannot_be_read() {
     if rustix::process::geteuid().is_root() {
         return;
